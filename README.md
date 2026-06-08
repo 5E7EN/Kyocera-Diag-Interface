@@ -32,8 +32,10 @@ https://github.com/user-attachments/assets/b4ae6ded-5514-4746-a40e-2a45283b3960
 ### Linux
 
 - `git clone https://github.com/5E7EN/Kyocera-Diag-Interface && cd Kyocera-Diag-Interface`
-- `sudo apt install python3-tk adb sg3-utils`
-- `pip install -r requirements.txt`
+- `sudo apt install python3-tk python3-venv adb sg3-utils`
+- `python3 -m venv .venv`
+- `source .venv/bin/activate`
+- `pip3 install -r requirements.txt`
 
 ### Windows (EXPERIMENTAL)
 
@@ -79,7 +81,7 @@ python main.py
 ### Linux
 
 ```
-sudo python3 main.py
+sudo env "PATH=$PATH" python3 main.py
 ```
 
 ### Steps
