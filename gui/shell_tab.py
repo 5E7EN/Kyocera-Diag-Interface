@@ -63,6 +63,12 @@ class ShellTab(ttk.Frame):
         )
         warn_label.pack(fill="x")
 
+        # Input area (packed first, anchored to the bottom, so it always
+        # reserves its space and never gets squeezed off-screen by the
+        # expanding terminal on smaller/low-DPI displays)
+        input_frame = ttk.Frame(self, padding=(16, 0, 16, 12))
+        input_frame.pack(side="bottom", fill="x")
+
         # Terminal output area
         term_frame = ttk.Frame(self)
         term_frame.pack(fill="both", expand=True, padx=16, pady=(4, 8))
@@ -85,10 +91,6 @@ class ShellTab(ttk.Frame):
 
         sb = styles.make_scrollbar(term_frame, self.terminal)
         sb.pack(side="right", fill="y")
-
-        # Input area
-        input_frame = ttk.Frame(self, padding=(16, 0, 16, 12))
-        input_frame.pack(fill="x")
 
         self.prompt_label = ttk.Label(
             input_frame, text="$ ", font=styles.FONT_TERMINAL, foreground=styles.ACCENT
