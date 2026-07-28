@@ -246,7 +246,7 @@ def exec_command(
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            raw = ep_in.read(16384, timeout=500)
+            raw = ep_in.read(16384, timeout=1000)
         except usb.core.USBTimeoutError:
             if chunks:
                 break
@@ -351,7 +351,7 @@ def _exec_shell(ep_out, ep_in, cmd: str, timeout_s: float = 10.0) -> str:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            raw = ep_in.read(16384, timeout=500)
+            raw = ep_in.read(16384, timeout=1000)
         except usb.core.USBTimeoutError:
             if chunks:
                 break
