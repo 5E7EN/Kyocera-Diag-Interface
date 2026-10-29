@@ -78,16 +78,14 @@ if sys.platform == "win32":
             ("data", ctypes.c_ubyte * 48),
         ]
 
-    def _get_cdrom_device(
-        vendor: str = "KYOCERA", model: str = "E4810-MSS"
-    ) -> Optional[str]:
+    def _get_cdrom_device(vendor: str = "KYOCERA") -> Optional[str]:
         r"""Find the Kyocera CDROM using \\.\CdRomN device path on Windows.
 
         Uses CdRomN paths instead of drive letters to bypass the volume manager,
         which blocks SCSI passthrough when no medium is present.
         """
         try:
-            # PowerShell: get CDROM device index, matching by name
+            # PowerShell: get CDROM device index, matching by vendor name
             result = subprocess.run(
                 [
                     "powershell",
@@ -106,7 +104,8 @@ if sys.platform == "win32":
             for drive in data:
                 name = (drive.get("Name") or "").upper()
                 drive_id = drive.get("Id") or ""
-                if "KYOCERA" in name or "E4810" in name or "E4610" in name:
+                logger.debug(f"CDROM drive found: {drive_id!r} name={name!r}")
+                if vendor.upper() in name:
                     # Id is a drive letter like "E:" — make it a device path
                     if not drive_id.startswith("\\\\"):
                         drive_id = f"\\\\.\\{drive_id}"
@@ -288,10 +287,8 @@ else:
             ("info", ctypes.c_uint),
         ]
 
-    def _get_cdrom_device(
-        vendor: str = "KYOCERA", model: str = "E4810-MSS"
-    ) -> Optional[str]:
-        """Find the SCSI generic device for the Kyocera CDROM on Linux."""
+    def _get_cdrom_device(vendor: str = "KYOCERA") -> Optional[str]:
+        """Find the block device for the Kyocera CDROM on Linux."""
         try:
             result = subprocess.run(
                 ["lsblk", "-J", "-o", "NAME,TYPE,VENDOR,MODEL,SERIAL"],
@@ -300,18 +297,23 @@ else:
                 check=True,
             )
             data = json.loads(result.stdout)
-        except (subprocess.CalledProcessError, json.JSONDecodeError, FileNotFoundError):
+        except (subprocess.CalledProcessError, json.JSONDecodeError, FileNotFoundError) as e:
+            logger.error(f"lsblk failed: {e}")
             return None
 
         for device in data.get("blockdevices", []):
             if device.get("type") == "rom":
                 dev_vendor = (device.get("vendor") or "").strip()
-                if dev_vendor == vendor and device.get("model") == model:
+                dev_model = device.get("model") or ""
+                logger.debug(f"ROM device found: /dev/{device.get('name')} vendor={dev_vendor!r} model={dev_model!r}")
+                if dev_vendor == vendor:
                     return "/dev/" + device.get("name")
         return None
 
     def send_diag_scsi(dev_path: str, mode: int = 0x02, timeout: int = 5000) -> bool:
         """Send SCSI vendor command to switch CDROM to diag mode on Linux."""
+        logger.info(f"Sending diagnostic mode {mode:#x} to {dev_path}")
+
         cdb = bytearray(10)
         cdb[0] = 0xF0
         cdb[2:6] = b"KCDT"
@@ -337,11 +339,18 @@ else:
             fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
             fcntl.ioctl(fd, SG_IO, sg_io)
         except OSError as e:
-            logger.error(f"SCSI ioctl failed: {e}")
+            logger.error(f"ioctl failed: {e}")
             return False
         finally:
             if fd is not None:
                 os.close(fd)
+
+        logger.debug(
+            f"Status: {sg_io.status:#x}, Host: {sg_io.host_status:#x}, Driver: {sg_io.driver_status:#x}"
+        )
+        if sg_io.sb_len_wr > 0:
+            sense = sense_buffer.raw[: sg_io.sb_len_wr]
+            logger.debug(f"Sense: {sense.hex()}")
 
         return (
             sg_io.status == 0
