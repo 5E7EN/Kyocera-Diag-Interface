@@ -7,6 +7,7 @@ Usage:
     sudo python3 main.py
 """
 
+import logging
 import os
 import sys
 
@@ -22,6 +23,11 @@ def _is_admin() -> bool:
 
 
 def main():
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
     if not _is_admin():
         if sys.platform == "win32":
             print("Error: This tool must be run as Administrator.")

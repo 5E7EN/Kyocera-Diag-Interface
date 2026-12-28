@@ -243,14 +243,19 @@ def exec_command(
     ep_out.write(hdlc.encode(pkt))
 
     chunks = []
+    consecutive_timeouts = 0
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
             raw = ep_in.read(16384, timeout=500)
         except usb.core.USBTimeoutError:
             if chunks:
-                break
+                consecutive_timeouts += 1
+                # 3 consecutive 500ms timeouts = 1.5s of silence; no more data coming
+                if consecutive_timeouts >= 3:
+                    break
             continue
+        consecutive_timeouts = 0
         payload = hdlc.decode(bytes(raw))
         if not payload or not payload.startswith(header):
             continue
@@ -305,7 +310,7 @@ def set_factory_flag(flags: int, vid: int = KYOCERA_VID, pid: int = PID_DIAG) ->
 def pull_file(
     remote_path: str,
     local_path: str,
-    chunk_size: int = 4096,
+    chunk_size: int = 512,
     vid: int = KYOCERA_VID,
     pid: int = PID_DIAG,
     progress_cb=None,
@@ -315,19 +320,33 @@ def pull_file(
     if not dev:
         raise ConnectionError("Diag device not found")
 
-    # Get file size
+    # Get file size — wc -c returns 0 for block devices, so fall back to blockdev
     size_out = _exec_shell(ep_out, ep_in, f"wc -c < {remote_path} 2>/dev/null")
     cleaned = "".join(c for c in size_out if c.isdigit() or c in (" ", "\n"))
     try:
         file_size = int(cleaned.strip().split()[0])
     except (ValueError, IndexError):
-        raise RuntimeError(f"Cannot determine file size: {size_out!r}")
+        file_size = 0
+    if file_size == 0:
+        size_out = _exec_shell(ep_out, ep_in, f"blockdev --getsize64 {remote_path} 2>/dev/null")
+        cleaned = "".join(c for c in size_out if c.isdigit() or c in (" ", "\n"))
+        try:
+            file_size = int(cleaned.strip().split()[0])
+        except (ValueError, IndexError):
+            pass
+    if file_size == 0:
+        raise RuntimeError(f"Cannot determine size of {remote_path!r} (not a regular file or block device?)")
 
     with open(local_path, "wb") as f:
         offset = 0
         while offset < file_size:
             to_read = min(chunk_size, file_size - offset)
-            cmd = f"dd if={remote_path} bs=1 skip={offset} count={to_read} 2>/dev/null | base64 -w 0"
+            # bs=1 is correct for regular files (byte-level skip/count).
+            # Block devices require aligned access: use bs=chunk_size with skip as block index.
+            if offset % chunk_size == 0 and to_read == chunk_size:
+                cmd = f"dd if={remote_path} bs={chunk_size} skip={offset // chunk_size} count=1 2>/dev/null | base64"
+            else:
+                cmd = f"dd if={remote_path} bs=1 skip={offset} count={to_read} 2>/dev/null | base64"
             b64 = _exec_shell(ep_out, ep_in, cmd, timeout_s=15.0).strip()
             if not b64:
                 raise RuntimeError(f"Empty response at offset {offset}")
@@ -348,21 +367,31 @@ def _exec_shell(ep_out, ep_in, cmd: str, timeout_s: float = 10.0) -> str:
     ep_out.write(hdlc.encode(pkt))
 
     chunks = []
+    consecutive_timeouts = 0
+    read_count = 0
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
             raw = ep_in.read(16384, timeout=500)
         except usb.core.USBTimeoutError:
             if chunks:
-                break
+                consecutive_timeouts += 1
+                logger.debug(f"_exec_shell: USB timeout #{consecutive_timeouts} (have {len(chunks)} chunks, {sum(len(c) for c in chunks)} chars)")
+                if consecutive_timeouts >= 3:
+                    break
             continue
+        read_count += 1
+        consecutive_timeouts = 0
         payload = hdlc.decode(bytes(raw))
         if not payload or not payload.startswith(header):
+            logger.debug(f"_exec_shell: read #{read_count}: {len(raw)} raw bytes, hdlc={'None' if payload is None else f'{len(payload)}B no header match'}")
             continue
         if len(payload) < 9:
+            logger.debug(f"_exec_shell: read #{read_count}: payload too short ({len(payload)}B)")
             break
         final_flag = payload[8]
         chunk = payload[9:].rstrip(b"\x00").decode("ascii", errors="replace")
+        logger.debug(f"_exec_shell: read #{read_count}: {len(raw)} raw, {len(payload)}B payload, final={final_flag}, chunk={len(chunk)} chars")
         if chunk:
             chunks.append(chunk)
         if final_flag:
