@@ -2,6 +2,7 @@
 
 import os
 import posixpath
+import sys
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -80,11 +81,16 @@ class FileTab(Page):
             self.result_label.pack_forget()
 
     def _browse(self) -> bool:
+        options = {}
+        if sys.platform != "darwin":
+            # Without this, Linux shows an empty, disabled type list. On macOS it
+            # would only add a cut-off "Format" row with a single choice.
+            options["filetypes"] = [("All files", "*")]
         path = filedialog.asksaveasfilename(
             parent=self,
             title="Save file as",
             initialfile=posixpath.basename(self.remote_entry.get().strip()),
-            filetypes=[("All files", "*")],
+            **options,
         )
         if not path:
             return False

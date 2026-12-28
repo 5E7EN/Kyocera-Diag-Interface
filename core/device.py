@@ -12,7 +12,7 @@ from typing import Optional
 
 import usb.core
 
-from . import diag, blockdev
+from . import blockdev, diag, usb_scsi
 
 logger = logging.getLogger("kdiag.device")
 
@@ -254,8 +254,28 @@ if sys.platform == "win32":
 
         return True
 
+elif sys.platform == "darwin":
+
+    def _get_cdrom_device() -> Optional[str]:
+        """Return a name for the phone's CDROM if it is connected on macOS."""
+        found = usb.core.find(idVendor=diag.KYOCERA_VID, idProduct=diag.PID_CDROM)
+        return "USB CDROM" if found else None
+
+    def send_diag_scsi(dev_path: str, mode: int = 0x02) -> bool:
+        """Send SCSI vendor command to switch CDROM to diag mode on macOS."""
+        dev = usb.core.find(idVendor=diag.KYOCERA_VID, idProduct=diag.PID_CDROM)
+        if not dev:
+            return False
+        logger.info(f"Sending diagnostic mode {mode:#x} over USB")
+
+        cdb = bytearray(10)
+        cdb[0] = 0xF0
+        cdb[2:6] = b"KCDT"
+        cdb[8] = mode
+        return usb_scsi.send_command(dev, bytes(cdb), data_length=48)
+
 else:
-    # Linux / POSIX
+    # Linux
     import fcntl
 
     SG_IO = 0x2285
@@ -507,8 +527,9 @@ def switch_to_adb() -> tuple:
     return False, "Timed out waiting for ADB mode"
 
 
-def switch_to_cdrom() -> bool:
-    """Switch device from ADB mode to CDROM mode."""
+def switch_to_cdrom() -> tuple[bool, str]:
+    """Switch device from ADB mode to CDROM mode. Returns (success, message)."""
+    problem = ""
     try:
         r = subprocess.run(
             ["adb", "shell", "svc", "usb", "setFunctions", "cdrom"],
@@ -516,9 +537,22 @@ def switch_to_cdrom() -> bool:
             text=True,
             timeout=10,
         )
-        return r.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+        problem = (r.stderr or r.stdout).strip()
+        logger.info(f"adb exited with {r.returncode}: {problem!r}")
+    except FileNotFoundError:
+        return False, "adb was not found. Install it, or add it to your PATH."
+    except subprocess.TimeoutExpired:
+        logger.info("adb did not return in time")
+
+    # Switching cuts the USB connection adb is using, so adb can report an error
+    # even though it worked. Whether the CDROM appears is what counts.
+    for _ in range(20):
+        time.sleep(0.5)
+        if detect_mode() == DeviceMode.CDROM:
+            return True, "Switched to CDROM mode"
+
+    message = "Timed out waiting for CDROM mode"
+    return False, f"{message} (adb said: {problem})" if problem else message
 
 
 def switch_to_diag() -> tuple[bool, str]:
@@ -533,23 +567,20 @@ def switch_to_diag() -> tuple[bool, str]:
 
     # Step 1: ADB -> CDROM
     if mode == DeviceMode.ADB:
-        if not switch_to_cdrom():
-            return False, "Failed to switch to CDROM mode via ADB"
-        # Wait for CDROM device to appear
-        for _ in range(20):
-            time.sleep(0.5)
-            if detect_mode() == DeviceMode.CDROM:
-                break
-        else:
-            return False, "Timed out waiting for CDROM mode"
+        ok, message = switch_to_cdrom()
+        if not ok:
+            return False, message
 
     # Step 2: CDROM -> Diag
     dev_path = _get_cdrom_device()
     if not dev_path:
         return False, "CDROM device not found"
 
-    if not send_diag_scsi(dev_path):
-        return False, "SCSI diag command failed"
+    try:
+        if not send_diag_scsi(dev_path):
+            return False, "SCSI diag command failed"
+    except RuntimeError as e:  # Explains what went wrong on macOS
+        return False, str(e)
 
     # Wait for diag device
     for _ in range(20):
