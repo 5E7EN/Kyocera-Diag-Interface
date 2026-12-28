@@ -1,235 +1,174 @@
-"""SELinux status probing and modification tab."""
+"""SELinux tab: how SELinux starts, how it runs now, and changing it."""
 
-import tkinter as tk
 from tkinter import ttk, messagebox
-import threading
 
 from . import styles
-from core import device, diag
+from .device_tab import confirm_reboot
+from .session import read_diag_info
+from .widgets import Card, Notice, Page, WrapLabel, set_enabled, set_visible
+from core import diag
+
+STATE_COLORS = {"Permissive": styles.SUCCESS, "Enforcing": styles.FG_PRIMARY}
 
 
-class SELinuxTab(ttk.Frame):
-    def __init__(self, parent, device_tab):
-        super().__init__(parent)
-        self.device_tab = device_tab
-        self._status_var = None
-        self._build_ui()
-
-    def set_status_var(self, var: tk.StringVar):
-        self._status_var = var
-
-    def _set_status(self, msg: str):
-        if self._status_var:
-            self._status_var.set(msg)
-
-    def _build_ui(self):
-        # Header
-        header = ttk.Frame(self, padding=(16, 16, 16, 8))
-        header.pack(fill="x")
-
-        ttk.Label(header, text="SELinux Control", style="Heading.TLabel").pack(
-            anchor="w"
+class SELinuxTab(Page):
+    def __init__(self, parent, session):
+        super().__init__(
+            parent,
+            "Enforcing, the default, blocks anything the device's security policy does "
+            "not allow. Permissive allows it and only records it.",
         )
-        se_desc = ttk.Label(
-            header,
-            text="Probe and modify the SELinux enforcement state via factory cmdline flags. "
-            "Requires diag mode. Changes take effect after reboot.",
-            foreground=styles.FG_DIM,
-            justify="left",
+        self.session = session
+        self._error = ""
+
+        self.diag_notice = self.add(Notice(self.content))
+
+        card = self.add(Card(self.content))
+        states = ttk.Frame(card.body, style="Card.TFrame")
+        states.pack(fill="x")
+        self.running_label = self._add_state(states, 0, "Running now")
+        self.setting_label = self._add_state(states, 1, "After a reboot")
+
+        self.error_label = WrapLabel(
+            card.body, style="Card.TLabel", foreground=styles.ERROR
         )
-        se_desc.pack(anchor="w", fill="x", pady=(4, 0))
 
-        # Current status card
-        status_card = ttk.LabelFrame(self, text=" Current Status ", padding=16)
-        status_card.pack(fill="x", padx=16, pady=8)
-
-        self.selinux_status = ttk.Label(
-            status_card, text="Unknown", font=styles.FONT_HEADING
-        )
-        self.selinux_status.pack(anchor="w")
-
-        self.selinux_detail = ttk.Label(status_card, text="", foreground=styles.FG_DIM)
-        self.selinux_detail.pack(anchor="w", pady=(4, 0))
-
-        self.probe_btn = ttk.Button(
-            status_card,
-            text="Check Status",
-            style="Accent.TButton",
-            command=self._probe_selinux,
-        )
-        self.probe_btn.pack(anchor="w", pady=(12, 0))
-
-        # Actions card
-        action_card = ttk.LabelFrame(self, text=" Actions", padding=16)
-        action_card.pack(fill="x", padx=16, pady=8)
-
-        btn_row = ttk.Frame(action_card)
-        btn_row.pack(fill="x")
-
+        self.buttons = ttk.Frame(card.body, style="Card.TFrame")
+        self.buttons.pack(fill="x", pady=(14, 0))
         self.permissive_btn = ttk.Button(
-            btn_row,
+            self.buttons,
             text="Set Permissive",
             style="Accent.TButton",
-            command=self._set_permissive,
+            command=lambda: self._change("permissive", diag.FACTORY_PERMISSIVE),
         )
         self.permissive_btn.pack(side="left", padx=(0, 8))
-
-        self.restore_btn = ttk.Button(
-            btn_row, text="Restore Enforcing", command=self._restore_enforcing
+        self.enforcing_btn = ttk.Button(
+            self.buttons,
+            text="Restore Enforcing",
+            command=lambda: self._change("enforcing", diag.FACTORY_CLEAR),
         )
-        self.restore_btn.pack(side="left", padx=(0, 8))
-
-        # Log output
-        log_frame = ttk.LabelFrame(self, text=" Log ", padding=8)
-        log_frame.pack(fill="both", expand=True, padx=16, pady=8)
-
-        text_container = ttk.Frame(log_frame)
-        text_container.pack(fill="both", expand=True)
-
-        self.log_text = styles.make_text_widget(
-            text_container, state="disabled", height=8
+        self.enforcing_btn.pack(side="left")
+        self.refresh_btn = ttk.Button(
+            self.buttons, text="Refresh", command=session.refresh_info
         )
-        self.log_text.pack(side="left", fill="both", expand=True)
+        self.refresh_btn.pack(side="right")
 
-        self.log_text.tag_configure("ok", foreground=styles.SUCCESS)
-        self.log_text.tag_configure("err", foreground=styles.ERROR)
-        self.log_text.tag_configure("warn", foreground=styles.WARNING)
+        self.reboot_notice = self.add(
+            Notice(self.content, "Reboot the device to apply the change.")
+        )
+        self.reboot_btn = ttk.Button(
+            self.reboot_notice.body,
+            text="Reboot Device",
+            style="Small.TButton",
+            command=lambda: confirm_reboot(session),
+        )
+        self.reboot_btn.pack(anchor="w", pady=(8, 0))
 
-        sb = styles.make_scrollbar(text_container, self.log_text)
-        sb.pack(side="right", fill="y")
+        session.subscribe(self._render)
 
-    def _log(self, msg: str, tag: str = None):
-        self.log_text.configure(state="normal")
-        if tag:
-            self.log_text.insert("end", msg + "\n", tag)
-        else:
-            self.log_text.insert("end", msg + "\n")
-        self.log_text.configure(state="disabled")
-        self.log_text.see("end")
+    def _add_state(self, parent, column: int, title: str):
+        ttk.Label(parent, text=title, style="Card.Dim.TLabel").grid(
+            row=0, column=column, sticky="w", padx=(0, 48)
+        )
+        value = ttk.Label(parent, style="Card.Heading.TLabel")
+        value.grid(row=1, column=column, sticky="w", padx=(0, 48))
+        return value
 
-    def _require_diag(self) -> bool:
-        if self.device_tab.current_mode != device.DeviceMode.DIAG:
-            self._log("Device must be in Diag mode for SELinux operations", "err")
-            self._set_status("SELinux: Diag mode required")
-            return False
-        return True
+    def _render(self):
+        session = self.session
+        flags = session.info.values["factory_cmdline"] if session.info else None
+        readable = bool(flags and flags["ok"])
 
-    def _probe_selinux(self):
-        if not self._require_diag():
-            return
-
-        self.probe_btn.configure(state="disabled")
-
-        def _do_probe():
-            try:
-                results = diag.probe()
-                # Also get runtime getenforce
-                getenforce = ""
-                try:
-                    getenforce = diag.exec_command("getenforce 2>&1")
-                except Exception:
-                    pass
-                self.after(0, lambda: self._show_probe(results, getenforce))
-            except ConnectionError as e:
-                msg = str(e)
-                self.after(0, lambda: self._probe_error(msg))
-
-        threading.Thread(target=_do_probe, daemon=True).start()
-
-    def _show_probe(self, results: dict, getenforce: str):
-        self.probe_btn.configure(state="normal")
-
-        fc = results.get("factory_cmdline", {})
-        if not fc.get("ok"):
-            self.selinux_status.configure(text="Error", foreground=styles.ERROR)
-            self.selinux_detail.configure(text="Failed to read factory cmdline")
-            self._log("Failed to read factory cmdline from DNAND", "err")
-            return
-
-        is_permissive = fc.get("kcpermissive", False)
-        getenforce = getenforce.strip() if getenforce else ""
-
-        if is_permissive:
-            self.selinux_status.configure(text="Permissive", foreground=styles.SUCCESS)
-            self._log(f"kcpermissive flag: SET", "ok")
-        else:
-            self.selinux_status.configure(
-                text="Enforcing (default)", foreground=styles.WARNING
+        running = setting = "Reading..." if session.busy and session.in_diag else "Unknown"
+        if session.info:
+            running = session.info.selinux_running.capitalize() or "Unknown"
+            setting = "Unknown"
+        if readable:
+            setting = "Permissive" if flags["kcpermissive"] else "Enforcing"
+        for label, state in (
+            (self.running_label, running),
+            (self.setting_label, setting),
+        ):
+            label.configure(
+                text=state, foreground=STATE_COLORS.get(state, styles.FG_DIM)
             )
-            self._log(f"kcpermissive flag: NOT set", "warn")
 
-        detail_parts = []
-        if getenforce:
-            detail_parts.append(f"Runtime: {getenforce}")
-            self._log(f"Runtime: {getenforce}")
-        detail_parts.append(f"kcfactory={'Y' if fc.get('kcfactory') else 'N'}")
-        detail_parts.append(f"kcmount={'Y' if fc.get('kcmount') else 'N'}")
-        detail_parts.append(f"raw flags={fc.get('flags', 0):#010x}")
+        if not session.in_diag:
+            self._error = ""
+            self.diag_notice.set_text(
+                f"Requires Diag mode. Current state: {session.mode_name}. "
+                "Switch modes in the Device tab."
+            )
+        set_visible(self.diag_notice, not session.in_diag)
 
-        self.selinux_detail.configure(text=" | ".join(detail_parts))
-
-    def _probe_error(self, msg: str):
-        self.probe_btn.configure(state="normal")
-        self.selinux_status.configure(text="Error", foreground=styles.ERROR)
-        self.selinux_detail.configure(text=msg)
-        self._log(f"Error: {msg}", "err")
-
-    def _set_permissive(self):
-        if not self._require_diag():
-            return
-
-        if not messagebox.askyesno(
-            "Confirm",
-            'SELinux will be set to "permissive" on next reboot.\n\n' "Continue?",
-            icon="warning",
-        ):
-            return
-
-        self._do_flag_write("permissive", diag.FACTORY_PERMISSIVE)
-
-    def _restore_enforcing(self):
-        if not self._require_diag():
-            return
-
-        if not messagebox.askyesno(
-            "Confirm",
-            'SELinux will be restored to "enforcing" on next reboot.\n\n' "Continue?",
-        ):
-            return
-
-        self._do_flag_write("enforcing", diag.FACTORY_CLEAR)
-
-    def _do_flag_write(self, label: str, flags: int):
-        self.permissive_btn.configure(state="disabled")
-        self.restore_btn.configure(state="disabled")
-        self._set_status(f"Writing SELinux {label} flag...")
-        self._log(f"Writing {label} flag ({flags:#04x}) to DNAND ID 9...")
-
-        def _write():
-            try:
-                ok = diag.set_factory_flag(flags)
-                self.after(0, lambda: self._on_write_done(ok, label))
-            except ConnectionError as e:
-                msg = str(e)
-                self.after(0, lambda: self._on_write_error(msg))
-
-        threading.Thread(target=_write, daemon=True).start()
-
-    def _on_write_done(self, ok: bool, label: str):
-        self.permissive_btn.configure(state="normal")
-        self.restore_btn.configure(state="normal")
-
-        if ok:
-            self._log(f"Successfully wrote {label} flag.", "ok")
-            self._log("Reboot the device for changes to take effect.", "warn")
-            self._set_status(f"SELinux {label} flag written - reboot required")
+        error = self._error or (session.info_error if session.in_diag else "")
+        if session.info and not readable:
+            error = error or "Could not read the SELinux setting from the device."
+        self.error_label.configure(text=error)
+        if error:
+            self.error_label.pack(fill="x", pady=(8, 0), before=self.buttons)
         else:
-            self._log(f"Failed to write {label} flag to DNAND", "err")
-            self._set_status(f"SELinux write failed")
+            self.error_label.pack_forget()
 
-    def _on_write_error(self, msg: str):
-        self.permissive_btn.configure(state="normal")
-        self.restore_btn.configure(state="normal")
-        self._log(f"Error: {msg}", "err")
-        self._set_status("SELinux write failed")
+        # Offer only changes that would do something. Restoring also clears the
+        # other factory flags, so it stays available while any of them is set.
+        ready = session.in_diag and not session.busy
+        set_enabled(self.permissive_btn, ready and readable and setting != "Permissive")
+        set_enabled(
+            self.enforcing_btn,
+            ready and readable and flags["flags"] != diag.FACTORY_CLEAR,
+        )
+        set_enabled(self.refresh_btn, ready)
 
+        needs_reboot = (
+            running in STATE_COLORS and setting in STATE_COLORS and running != setting
+        )
+        set_visible(self.reboot_notice, needs_reboot)
+        set_enabled(self.reboot_btn, ready)
+
+    def _change(self, name: str, flags: int):
+        message = f"SELinux will be {name} after the next reboot.\n\nContinue?"
+        risky = not self.session.info.values["all_ok"]
+        if risky:
+            message = (
+                "Some values could not be read from this device, so writing to it now "
+                "is not recommended.\n\n" + message
+            )
+        if not messagebox.askyesno(
+            "Change SELinux",
+            message,
+            icon="warning",
+            default="no" if risky else "yes",
+        ):
+            return
+
+        def _work():
+            if not diag.set_factory_flag(flags):
+                return False, None
+            try:
+                return True, read_diag_info()
+            except Exception:
+                return True, None
+
+        self._error = ""
+        self.session.run(
+            f"Setting SELinux to {name}",
+            _work,
+            lambda result: self._on_changed(name, *result),
+            lambda message: self._on_failed(name, message),
+            unsafe_to_close=True,
+        )
+
+    def _on_changed(self, name: str, ok: bool, info):
+        if not ok:
+            self._on_failed(name, "the device rejected the change.")
+        elif info:
+            self.session.set_info(info, f"SELinux set to {name}", "ok")
+        else:
+            self.session.set_info(
+                None, "The change was saved but could not be read back. Try Refresh.", "warn"
+            )
+
+    def _on_failed(self, name: str, message: str):
+        self._error = f"Could not set SELinux to {name}: {message}"
+        self.session.set_status("SELinux change failed", "err")

@@ -1,263 +1,319 @@
-"""Dark theme styling for the application."""
+"""Dark theme: colors, fonts and ttk styles."""
 
+import sys
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk
 
 # Color palette
-BG_DARK = "#1a1a2e"
-BG_MID = "#16213e"
-BG_LIGHT = "#0f3460"
-BG_ENTRY = "#1c2541"
-FG_PRIMARY = "#e0e0e0"
-FG_SECONDARY = "#a0a0b8"
-FG_DIM = "#6c6c80"
-ACCENT = "#00b4d8"
-ACCENT_HOVER = "#48cae4"
-SUCCESS = "#06d6a0"
-WARNING = "#ffd166"
-ERROR = "#ef476f"
-BORDER = "#2a2a4a"
+BG_DARK = "#14171c"  # window
+BG_MID = "#1c2027"  # cards, status bar
+BG_LIGHT = "#2a303a"  # buttons, raised elements
+BG_HOVER = "#363e4a"
+BG_ENTRY = "#0f1216"  # inputs, logs, terminal
+FG_PRIMARY = "#e6e9ee"
+FG_SECONDARY = "#b6bdc8"
+FG_DIM = "#949dab"
+FG_DISABLED = "#6a7280"
+FG_ON_ACCENT = "#08171c"
+ACCENT = "#4cc2e0"
+ACCENT_HOVER = "#7bd5eb"
+SUCCESS = "#4fc38a"
+WARNING = "#e5b454"
+ERROR = "#f28089"
+DANGER_BG = "#9b2f3c"
+BORDER = "#363d48"
 
-# Font definitions
-FONT_FAMILY = "Segoe UI"
-FONT_MONO = "Consolas"
-FONT_FALLBACK = "TkDefaultFont"
-FONT_MONO_FALLBACK = "TkFixedFont"
+MENU_COLORS = {
+    "background": BG_LIGHT,
+    "foreground": FG_PRIMARY,
+    "activeBackground": ACCENT,
+    "activeForeground": FG_ON_ACCENT,
+    "disabledForeground": FG_DISABLED,
+    "relief": "flat",
+}
 
-FONT_NORMAL = (FONT_FAMILY, 10)
-FONT_SMALL = (FONT_FAMILY, 9)
-FONT_HEADING = (FONT_FAMILY, 12, "bold")
-FONT_TITLE = (FONT_FAMILY, 16, "bold")
-FONT_TERMINAL = (FONT_MONO, 10)
-FONT_TERMINAL_SMALL = (FONT_MONO, 9)
+# Spacing
+PAGE_PAD = 16
+GAP = 10
+
+# Message kind -> color
+KIND_COLORS = {"": FG_SECONDARY, "ok": SUCCESS, "warn": WARNING, "err": ERROR}
+
+# Font definitions (resolved to installed families in apply_theme)
+FONT_FAMILIES = ("Segoe UI", "Helvetica Neue", "Noto Sans", "Ubuntu", "DejaVu Sans")
+FONT_MONO_FAMILIES = (
+    "Consolas",
+    "Menlo",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Ubuntu Mono",
+)
+
+FONT_NORMAL = ("TkDefaultFont", 10)
+FONT_SMALL = ("TkDefaultFont", 9)
+FONT_BOLD = ("TkDefaultFont", 10, "bold")
+FONT_HEADING = ("TkDefaultFont", 12, "bold")
+FONT_TITLE = ("TkDefaultFont", 15, "bold")
+FONT_TERMINAL = ("TkFixedFont", 10)
 
 
-def _check_font(root, preferred, fallback):
-    """Return preferred font family if available, else fallback."""
-    import tkinter.font as tkfont
+def _pick_font(root, candidates, fallback):
+    """Return the first installed family, else the family behind a Tk named font."""
+    available = set(tkfont.families(root))
+    for family in candidates:
+        if family in available:
+            return family
+    return tkfont.nametofont(fallback).actual("family")
 
-    available = tkfont.families()
-    return preferred if preferred in available else fallback
+
+def text_size(columns: int, lines: int) -> tuple:
+    """Pixel size of a block of normal text, so layout follows font scaling."""
+    font = tkfont.Font(font=FONT_NORMAL)
+    return font.measure("0") * columns, font.metrics("linespace") * lines
 
 
 def apply_theme(root: tk.Tk):
     """Apply dark theme to the root window and all ttk widgets."""
-    # Check font availability
-    family = _check_font(root, FONT_FAMILY, FONT_FALLBACK)
-    mono = _check_font(root, FONT_MONO, FONT_MONO_FALLBACK)
+    global FONT_NORMAL, FONT_SMALL, FONT_BOLD, FONT_HEADING, FONT_TITLE, FONT_TERMINAL
+    family = _pick_font(root, FONT_FAMILIES, "TkDefaultFont")
+    mono = _pick_font(root, FONT_MONO_FAMILIES, "TkFixedFont")
 
-    # Update module-level font tuples
-    global FONT_NORMAL, FONT_SMALL, FONT_HEADING, FONT_TITLE, FONT_TERMINAL, FONT_TERMINAL_SMALL
-    FONT_NORMAL = (family, 10)
-    FONT_SMALL = (family, 9)
-    FONT_HEADING = (family, 12, "bold")
-    FONT_TITLE = (family, 16, "bold")
-    FONT_TERMINAL = (mono, 10)
-    FONT_TERMINAL_SMALL = (mono, 9)
+    # macOS renders one point as one pixel, so the same sizes look much smaller
+    bump = 3 if sys.platform == "darwin" else 0
+    FONT_NORMAL = (family, 10 + bump)
+    FONT_SMALL = (family, 9 + bump)
+    FONT_BOLD = (family, 10 + bump, "bold")
+    FONT_HEADING = (family, 12 + bump, "bold")
+    FONT_TITLE = (family, 15 + bump, "bold")
+    FONT_TERMINAL = (mono, 10 + bump)
 
     root.configure(bg=BG_DARK)
 
     style = ttk.Style(root)
     style.theme_use("clam")
 
-    # General
     style.configure(
         ".",
         background=BG_DARK,
         foreground=FG_PRIMARY,
         font=FONT_NORMAL,
+        bordercolor=BORDER,
+        lightcolor=BG_DARK,
+        darkcolor=BG_DARK,
+        focuscolor=ACCENT,
         borderwidth=0,
         relief="flat",
     )
-
-    # Frame
-    style.configure("TFrame", background=BG_DARK)
-    style.configure("Card.TFrame", background=BG_MID, relief="solid", borderwidth=1)
-
-    # Label
-    style.configure(
-        "TLabel", background=BG_DARK, foreground=FG_PRIMARY, font=FONT_NORMAL
+    # Replaces clam's light grey for disabled widgets
+    style.map(
+        ".",
+        background=[("disabled", BG_DARK)],
+        foreground=[("disabled", FG_DISABLED)],
     )
-    style.configure("Heading.TLabel", font=FONT_HEADING, foreground=ACCENT)
-    style.configure("Title.TLabel", font=FONT_TITLE, foreground=FG_PRIMARY)
-    style.configure("Dim.TLabel", foreground=FG_DIM, font=FONT_SMALL)
-    style.configure("Success.TLabel", foreground=SUCCESS)
-    style.configure("Warning.TLabel", foreground=WARNING)
-    style.configure("Error.TLabel", foreground=ERROR)
+
+    # Frames and labels. Every label style also has a "Card." variant whose
+    # background matches the card surface.
+    style.configure("TFrame", background=BG_DARK)
+    style.configure("Card.TFrame", background=BG_MID)
+    label_styles = {
+        "TLabel": dict(foreground=FG_PRIMARY, font=FONT_NORMAL),
+        "Title.TLabel": dict(foreground=FG_PRIMARY, font=FONT_TITLE),
+        "Heading.TLabel": dict(foreground=FG_PRIMARY, font=FONT_HEADING),
+        "Section.TLabel": dict(foreground=FG_SECONDARY, font=FONT_BOLD),
+        "Dim.TLabel": dict(foreground=FG_DIM, font=FONT_SMALL),
+    }
+    for name, options in label_styles.items():
+        style.configure(name, background=BG_DARK, **options)
+        style.configure(f"Card.{name}", background=BG_MID, **options)
     style.configure(
         "Status.TLabel", background=BG_MID, foreground=FG_SECONDARY, font=FONT_SMALL
     )
 
-    # Button
-    style.configure(
+    # Buttons: the border shows keyboard focus, so drop clam's dashed ring
+    style.layout(
         "TButton",
-        background=BG_LIGHT,
-        foreground=FG_PRIMARY,
-        font=FONT_NORMAL,
-        padding=(16, 8),
-        relief="flat",
+        [
+            (
+                "Button.border",
+                {
+                    "sticky": "nswe",
+                    "border": "1",
+                    "children": [
+                        (
+                            "Button.padding",
+                            {
+                                "sticky": "nswe",
+                                "children": [("Button.label", {"sticky": "nswe"})],
+                            },
+                        )
+                    ],
+                },
+            )
+        ],
     )
-    style.map(
-        "TButton",
-        background=[("active", ACCENT), ("disabled", BG_MID)],
-        foreground=[("disabled", FG_DIM)],
-    )
-
-    style.configure(
-        "Accent.TButton",
-        background=ACCENT,
-        foreground="#ffffff",
-        font=FONT_NORMAL,
-        padding=(16, 8),
-    )
-    style.map(
-        "Accent.TButton",
-        background=[("active", ACCENT_HOVER), ("disabled", BG_MID)],
-        foreground=[("disabled", FG_DIM)],
-    )
-
-    style.configure(
-        "Danger.TButton",
-        background=ERROR,
-        foreground="#ffffff",
-        font=FONT_NORMAL,
-        padding=(16, 8),
-    )
-    style.map(
-        "Danger.TButton", background=[("active", "#ff6b8a"), ("disabled", BG_MID)]
-    )
-
-    style.configure(
-        "Success.TButton",
-        background=SUCCESS,
-        foreground="#1a1a2e",
-        font=FONT_NORMAL,
-        padding=(16, 8),
-    )
-    style.map(
-        "Success.TButton",
-        background=[("active", "#2ee8b7"), ("disabled", BG_MID)],
-        foreground=[("disabled", FG_DIM)],
-    )
+    _button(style, "TButton", BG_LIGHT, BG_HOVER, FG_PRIMARY, BORDER)
+    _button(style, "Accent.TButton", ACCENT, ACCENT_HOVER, FG_ON_ACCENT, ACCENT)
+    _button(style, "Danger.TButton", BG_MID, DANGER_BG, ERROR, DANGER_BG, "#ffffff")
+    _button(style, "Small.TButton", BG_LIGHT, BG_HOVER, FG_PRIMARY, BORDER)
+    style.configure("Small.TButton", font=FONT_SMALL, padding=(10, 3))
 
     # Notebook (tabs)
-    style.configure("TNotebook", background=BG_DARK, borderwidth=0)
+    style.configure(
+        "TNotebook", background=BG_DARK, borderwidth=0, tabmargins=(PAGE_PAD, 0, 0, 0)
+    )
     style.configure(
         "TNotebook.Tab",
-        background=BG_MID,
-        foreground=FG_SECONDARY,
+        background=BG_DARK,
+        foreground=FG_DIM,
         font=FONT_NORMAL,
-        padding=(20, 10),
+        padding=(18, 8),
+        bordercolor=BG_DARK,
+        lightcolor=BG_DARK,
     )
     style.map(
         "TNotebook.Tab",
-        background=[("selected", BG_LIGHT)],
-        foreground=[("selected", ACCENT)],
-        padding=[("selected", (20, 10))],
+        background=[("selected", BG_LIGHT), ("active", BG_MID)],
+        foreground=[("selected", FG_PRIMARY), ("active", FG_PRIMARY)],
+        bordercolor=[("selected", BORDER)],
+        lightcolor=[("selected", BG_LIGHT), ("active", BG_MID)],
+        padding=[("selected", (18, 8))],
+        expand=[("selected", (0, 0, 0, 0))],
     )
 
-    # Entry
+    style.configure("TSeparator", background=BORDER)
+
+    style.configure(
+        "TProgressbar",
+        background=ACCENT,
+        troughcolor=BG_LIGHT,
+        bordercolor=BG_LIGHT,
+        lightcolor=ACCENT,
+        darkcolor=ACCENT,
+        borderwidth=0,
+        thickness=6,
+    )
+
+    # Scrollbars: slim, no arrow buttons
+    thumb = [("disabled", BG_ENTRY), ("active", FG_DISABLED)]
+    for orient, sticky in (("Vertical", "ns"), ("Horizontal", "ew")):
+        name = f"{orient}.TScrollbar"
+        thumb_layout = (f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})
+        style.layout(
+            name,
+            [
+                (
+                    f"{orient}.Scrollbar.trough",
+                    {"sticky": sticky, "children": [thumb_layout]},
+                )
+            ],
+        )
+        style.configure(
+            name,
+            background=BG_HOVER,
+            troughcolor=BG_ENTRY,
+            bordercolor=BG_ENTRY,
+            lightcolor=BG_HOVER,
+            darkcolor=BG_HOVER,
+            gripcount=0,
+            arrowsize=10,
+        )
+        style.map(name, background=thumb, lightcolor=thumb, darkcolor=thumb)
+
+    _style_tk_dialogs(root, style)
+
+
+def _style_tk_dialogs(root, style):
+    """Theme the file and message dialogs that Tk draws itself on Linux."""
     style.configure(
         "TEntry",
         fieldbackground=BG_ENTRY,
         foreground=FG_PRIMARY,
         insertcolor=FG_PRIMARY,
-        borderwidth=1,
-        relief="solid",
-        padding=(8, 6),
-    )
-
-    # Separator
-    style.configure("TSeparator", background=BORDER)
-
-    # Progressbar
-    style.configure(
-        "TProgressbar",
-        background=ACCENT,
-        troughcolor=BG_MID,
-        borderwidth=0,
-        thickness=6,
-    )
-
-    # LabelFrame
-    style.configure(
-        "TLabelframe",
-        background=BG_DARK,
-        foreground=ACCENT,
-        borderwidth=1,
-        relief="solid",
-    )
-    style.configure(
-        "TLabelframe.Label", background=BG_DARK, foreground=ACCENT, font=FONT_NORMAL
-    )
-
-
-class Tooltip:
-    """Show a tooltip popup when hovering over a widget."""
-
-    def __init__(self, widget: tk.Widget, text: str):
-        self._widget = widget
-        self._text = text
-        self._tip: tk.Toplevel | None = None
-        widget.bind("<Enter>", self._show)
-        widget.bind("<Leave>", self._hide)
-
-    def _show(self, event=None):
-        if self._tip:
-            return
-        x = self._widget.winfo_rootx() + self._widget.winfo_width() // 2
-        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
-
-        self._tip = tk.Toplevel(self._widget)
-        self._tip.wm_overrideredirect(True)
-        self._tip.wm_geometry(f"+{x}+{y}")
-
-        lbl = tk.Label(
-            self._tip,
-            text=self._text,
-            bg="#2a2a4a",
-            fg=FG_PRIMARY,
-            font=FONT_SMALL,
-            relief="flat",
-            padx=10,
-            pady=6,
-            wraplength=320,
-            justify="left",
-        )
-        lbl.pack()
-
-    def _hide(self, event=None):
-        if self._tip:
-            self._tip.destroy()
-            self._tip = None
-
-
-def make_text_widget(parent, **kwargs) -> tk.Text:
-    """Create a styled Text widget matching the dark theme."""
-    defaults = dict(
-        bg=BG_ENTRY,
-        fg=FG_PRIMARY,
-        insertbackground=FG_PRIMARY,
         selectbackground=ACCENT,
-        selectforeground="#ffffff",
-        font=FONT_TERMINAL,
-        relief="flat",
-        borderwidth=0,
-        padx=8,
-        pady=8,
-        wrap="word",
+        selectforeground=FG_ON_ACCENT,
+        borderwidth=1,
+        padding=4,
     )
-    defaults.update(kwargs)
-    return tk.Text(parent, **defaults)
+    style.map(
+        "TEntry",
+        fieldbackground=[("disabled", BG_MID)],
+        bordercolor=[("focus", ACCENT)],
+        lightcolor=[("focus", ACCENT)],
+        selectbackground=[("!focus", BG_HOVER)],
+        selectforeground=[("!focus", FG_PRIMARY)],
+    )
+    style.configure(
+        "TMenubutton",
+        background=BG_LIGHT,
+        foreground=FG_PRIMARY,
+        arrowcolor=FG_SECONDARY,
+        padding=(8, 5),
+    )
+    style.map("TMenubutton", background=[("disabled", BG_MID), ("active", BG_HOVER)])
+    style.configure(
+        "TCheckbutton",
+        indicatorbackground=BG_ENTRY,
+        indicatorforeground=ACCENT,
+        upperbordercolor=BORDER,
+        lowerbordercolor=BORDER,
+    )
+    style.map(
+        "TCheckbutton",
+        background=[("active", BG_DARK)],
+        indicatorbackground=[("active", BG_HOVER)],
+    )
+
+    if root.tk.call("tk", "windowingsystem") == "x11":
+        for option, value in MENU_COLORS.items():
+            root.option_add(f"*Menu.{option}", value)
+        _darken_file_list(root)
 
 
-def make_scrollbar(parent, target, orient="vertical") -> ttk.Scrollbar:
-    """Create and link a scrollbar to a text/canvas widget."""
-    sb = ttk.Scrollbar(parent, orient=orient)
-    if orient == "vertical":
-        sb.configure(command=target.yview)
-        target.configure(yscrollcommand=sb.set)
-    else:
-        sb.configure(command=target.xview)
-        target.configure(xscrollcommand=sb.set)
-    return sb
+def _darken_file_list(root):
+    """Recolor the dialog's file list, which Tk hard-codes to black on white."""
+    try:
+        root.tk.eval(
+            f"""
+            auto_load ::tk::IconList
+            oo::define ::tk::IconList {{
+                renamemethod Create TkCreate
+                method Create {{}} {{
+                    variable canvas
+                    variable fill
+                    set result [my TkCreate]
+                    $canvas configure -background {BG_ENTRY}
+                    set fill {FG_PRIMARY}
+                    return $result
+                }}
+            }}
+            """
+        )
+    except tk.TclError:
+        pass  # Tk's internals changed: the list stays light but readable
+
+
+def _button(style, name, bg, hover, fg, border, hover_fg=None):
+    """Configure one flat button style. State maps are first-match-wins."""
+    style.configure(
+        name,
+        background=bg,
+        foreground=fg,
+        font=FONT_NORMAL,
+        padding=(14, 6),
+        anchor="center",
+        borderwidth=1,
+        relief="raised",  # clam skips the border entirely when flat
+        bordercolor=border,
+        lightcolor=bg,
+        darkcolor=bg,
+    )
+    fill = [("disabled", BG_MID), ("active", hover)]
+    style.map(
+        name,
+        background=fill,
+        lightcolor=fill,
+        darkcolor=fill,
+        foreground=[("disabled", FG_DISABLED), ("active", hover_fg or fg)],
+        bordercolor=[("disabled", BORDER), ("focus", FG_PRIMARY)],
+    )

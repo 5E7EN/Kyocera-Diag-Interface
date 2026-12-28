@@ -11,17 +11,10 @@ def show_credits(parent: tk.Tk):
     """Show the info/credits dialog."""
     dialog = tk.Toplevel(parent)
     dialog.title("Info / Credits")
-    dialog.geometry("520x420")
     dialog.resizable(False, False)
     dialog.configure(bg=styles.BG_DARK)
     dialog.transient(parent)
     dialog.grab_set()
-
-    # Center on parent
-    dialog.update_idletasks()
-    x = parent.winfo_x() + (parent.winfo_width() - 520) // 2
-    y = parent.winfo_y() + (parent.winfo_height() - 420) // 2
-    dialog.geometry(f"+{x}+{y}")
 
     frame = ttk.Frame(dialog, padding=24)
     frame.pack(fill="both", expand=True)
@@ -35,7 +28,7 @@ def show_credits(parent: tk.Tk):
     credits_text = (
         "GUI: @ClaudeAI and @5E7EN\n\n"
         "Scripts & tooling: @5E7EN and @LeoBuskin\n\n"
-        "Special thanks to @LeoBuskin for findings that helped identify the mechanisms implemented in this project.\n\n---\n\n"
+        "Special thanks to @LeoBuskin for findings that helped identify the mechanisms implemented in this project.\n\n"
         "Methods adapted from official, publicly-available Kyocera/Qualcomm tooling and device analysis.\n"
         "More features coming soon™."
     )
@@ -59,3 +52,10 @@ def show_credits(parent: tk.Tk):
     ttk.Button(
         frame, text="Close", style="Accent.TButton", command=dialog.destroy
     ).pack(anchor="e", pady=(20, 0))
+    dialog.bind("<Escape>", lambda e: dialog.destroy())
+
+    # Center on parent once the content has set the size
+    dialog.update_idletasks()
+    x = parent.winfo_x() + (parent.winfo_width() - dialog.winfo_reqwidth()) // 2
+    y = parent.winfo_y() + (parent.winfo_height() - dialog.winfo_reqheight()) // 2
+    dialog.geometry(f"+{x}+{y}")

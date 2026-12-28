@@ -1,267 +1,205 @@
 """Interactive shell tab supporting both ADB and Diag modes."""
 
+import sys
 import tkinter as tk
 from tkinter import ttk
-import threading
 
 from . import styles
+from .session import Mode
+from .widgets import Entry, Notice, Page, TextArea, WrapLabel, set_enabled, set_visible
 from core import device, diag
 
 
-class ShellTab(ttk.Frame):
-    def __init__(self, parent, device_tab):
-        super().__init__(parent)
-        self.device_tab = device_tab
-        self._status_var = None
+class ShellTab(Page):
+    def __init__(self, parent, session):
+        super().__init__(parent, full_width=True)
+        self.session = session
         self._history = []
-        self._history_idx = -1
-        self._busy = False
-        self._diag_user = "system"  # Updated on first command in diag mode
-        self._diag_user_probed = False
-        self._build_ui()
+        self._history_index = 0  # Equal to len(history) when not browsing
+        self._draft = ""
+        self._running = False
 
-    def set_status_var(self, var: tk.StringVar):
-        self._status_var = var
+        header = self.add(ttk.Frame(self.content))
+        ttk.Button(
+            header, text="Clear", style="Small.TButton", command=self._clear_output
+        ).pack(side="right", anchor="n")
+        ttk.Button(
+            header, text="Copy", style="Small.TButton", command=self._copy_output
+        ).pack(side="right", anchor="n", padx=8)
+        WrapLabel(
+            header,
+            text="Runs over ADB or Diag, whichever is active. Commands run separately, "
+            "so cd does not persist.",
+            style="Dim.TLabel",
+        ).pack(side="left", fill="x", expand=True)
 
-    def _set_status(self, msg: str):
-        if self._status_var:
-            self._status_var.set(msg)
-
-    def _build_ui(self):
-        # Info banner
-        info_frame = ttk.Frame(self, padding=(16, 8))
-        info_frame.pack(fill="x")
-
-        ttk.Label(info_frame, text="Interactive Shell", style="Heading.TLabel").pack(
-            anchor="w"
+        self.add(
+            Notice(
+                self.content,
+                "Unless your bootloader is unlocked, any edits to /system or other "
+                "verified partitions WILL BRICK YOUR DEVICE. Use at your own risk.",
+                styles.ERROR,
+            )
         )
-        desc_label = ttk.Label(
-            info_frame,
-            text="Commands execute via ADB (in ADB mode) or Diag protocol (in Diag mode). "
-            "Each command runs independently - cd and other stateful commands do not persist between executions.",
-            foreground=styles.FG_DIM,
-            justify="left",
+        self.unavailable_notice = self.add(Notice(self.content))
+
+        self.output = self.add(TextArea(self.content), expand=True)
+        self.output.add_tag("prompt", foreground=styles.ACCENT)
+        self.output.add_tag("err", foreground=styles.ERROR)
+        self.output.add_tag("info", foreground=styles.FG_DIM)
+        self._build_input()
+
+        # Typing or pasting while the output has focus goes to the input
+        self.output.text.bind("<Key>", self._redirect_key)
+        self.output.text.bind("<<Paste>>", self._redirect_paste)
+
+        session.subscribe(self._render)
+
+    def _build_input(self):
+        # Prompt, input and button share one field, which lights up on focus
+        self.input_bar = self.add(
+            tk.Frame(self.content, bg=styles.BG_ENTRY, highlightthickness=1)
         )
-        desc_label.pack(anchor="w", fill="x", pady=(4, 0))
-
-        # Warning banner
-        warn_frame = ttk.Frame(self)
-        warn_frame.pack(fill="x", padx=16, pady=(4, 0))
-        warn_frame.configure(style="TFrame")
-
-        warn_label = ttk.Label(
-            warn_frame,
-            text=(
-                "DISCLAIMER: Unless your bootloader is unlocked, any edits to /system or other "
-                "verified partitions WILL BRICK YOUR DEVICE. "
-                "We take no responsibility for anything that happens to your device."
-            ),
-            foreground=styles.ERROR,
-            background="#2a0a0f",
-            justify="left",
-            padding=(10, 8),
-        )
-        warn_label.pack(fill="x")
-
-        # Input area (packed first, anchored to the bottom, so it always
-        # reserves its space and never gets squeezed off-screen by the
-        # expanding terminal on smaller/low-DPI displays)
-        input_frame = ttk.Frame(self, padding=(16, 0, 16, 12))
-        input_frame.pack(side="bottom", fill="x")
-
-        # Terminal output area
-        term_frame = ttk.Frame(self)
-        term_frame.pack(fill="both", expand=True, padx=16, pady=(4, 8))
-
-        self.terminal = styles.make_text_widget(
-            term_frame,
-            state="disabled",
-            wrap="word",
-            bg="#0d1117",
-            fg="#c9d1d9",
+        self.prompt_label = tk.Label(
+            self.input_bar,
+            bg=styles.BG_ENTRY,
+            fg=styles.ACCENT,
             font=styles.FONT_TERMINAL,
         )
-        self.terminal.pack(side="left", fill="both", expand=True)
-
-        # Configure text tags for coloring
-        self.terminal.tag_configure("prompt", foreground=styles.ACCENT)
-        self.terminal.tag_configure("error", foreground=styles.ERROR)
-        self.terminal.tag_configure("info", foreground=styles.FG_DIM)
-        self.terminal.tag_configure("success", foreground=styles.SUCCESS)
-
-        sb = styles.make_scrollbar(term_frame, self.terminal)
-        sb.pack(side="right", fill="y")
-
-        self.prompt_label = ttk.Label(
-            input_frame, text="$ ", font=styles.FONT_TERMINAL, foreground=styles.ACCENT
+        self.prompt_label.pack(side="left", padx=(8, 0))
+        self.execute_btn = ttk.Button(
+            self.input_bar, style="Accent.TButton", command=self._on_button
         )
-        self.prompt_label.pack(side="left")
-
-        self.cmd_entry = tk.Entry(
-            input_frame,
-            font=styles.FONT_TERMINAL,
-            bg="#0d1117",
-            fg="#c9d1d9",
-            insertbackground="#c9d1d9",
-            relief="flat",
-            borderwidth=0,
+        self.execute_btn.pack(side="right", padx=4, pady=4)
+        self.cmd_entry = Entry(
+            self.input_bar,
+            placeholder="Type a command",
+            newline="; ",
+            highlightthickness=0,
         )
-        self.cmd_entry.pack(side="left", fill="x", expand=True, ipady=6)
+        self.cmd_entry.pack(side="left", fill="both", expand=True)
+
+        def _highlight(color):
+            self.input_bar.configure(highlightbackground=color, highlightcolor=color)
+
+        _highlight(styles.BORDER)
+        self.cmd_entry.bind("<FocusIn>", lambda e: _highlight(styles.ACCENT))
+        self.cmd_entry.bind("<FocusOut>", lambda e: _highlight(styles.BORDER))
         self.cmd_entry.bind("<Return>", self._on_enter)
-        self.cmd_entry.bind("<Up>", self._history_up)
-        self.cmd_entry.bind("<Down>", self._history_down)
+        self.cmd_entry.bind("<KP_Enter>", self._on_enter)
+        self.cmd_entry.bind("<Up>", lambda e: self._browse_history(-1))
+        self.cmd_entry.bind("<Down>", lambda e: self._browse_history(1))
+
+    def focus_input(self):
         self.cmd_entry.focus_set()
 
-        send_btn = ttk.Button(
-            input_frame, text="Execute", style="Accent.TButton", command=self._on_enter
-        )
-        send_btn.pack(side="right", padx=(8, 0))
+    def _available(self) -> bool:
+        return self.session.mode in (Mode.ADB, Mode.DIAG)
 
-        # Write initial message
-        self._append_text(
-            "Type commands below. Use Up/Down arrows for history.\n\n", "info"
-        )
+    def _prompt(self) -> str:
+        model = self.session.model or "device"
+        if self.session.mode == Mode.ADB:
+            return f"{model}:/ $"
+        if self.session.in_diag:
+            user = self.session.info.shell_user if self.session.info else "system"
+            return f"{user}@{model}:/ {'#' if user == 'root' else '$'}"
+        return "$"
 
-    def _get_prompt_string(self) -> str:
-        """Build prompt based on current mode and access level."""
-        mode = self.device_tab.current_mode
-        model = self.device_tab.device_model or "device"
-
-        if mode == device.DeviceMode.ADB:
-            return f"{model}:/ $ "
-        elif mode == device.DeviceMode.DIAG:
-            user = self._diag_user
-            suffix = "# " if user == "root" else "$ "
-            return f"{user}@{model}:/ {suffix}"
+    def _render(self):
+        available = self._available()
+        self.prompt_label.configure(text=self._prompt())
+        set_visible(self.unavailable_notice, not available)
+        if not available:
+            self.unavailable_notice.set_text(
+                f"Requires ADB or Diag mode. Current state: {self.session.mode_name}."
+            )
+        if self._running:
+            self.execute_btn.configure(text="Stop waiting", state="normal")
         else:
-            return "$ "
+            self.execute_btn.configure(text="Execute")
+            set_enabled(self.execute_btn, available and not self.session.busy)
 
-    def _update_prompt(self):
-        self.prompt_label.configure(text=self._get_prompt_string())
+    # -- Running commands ----------------------------------------------------
 
-    def _append_text(self, text: str, tag: str = None):
-        self.terminal.configure(state="normal")
-        if tag:
-            self.terminal.insert("end", text, tag)
+    def _on_button(self):
+        if self._running:
+            self._stop_waiting()
         else:
-            self.terminal.insert("end", text)
-        self.terminal.configure(state="disabled")
-        self.terminal.see("end")
+            self._on_enter()
 
     def _on_enter(self, event=None):
-        if self._busy:
-            return
-
-        cmd = self.cmd_entry.get().strip()
-        if not cmd:
-            return
-
-        self.cmd_entry.delete(0, "end")
-        self._history.append(cmd)
-        self._history_idx = -1
-
-        mode = self.device_tab.current_mode
-        if mode == device.DeviceMode.DISCONNECTED:
-            self._append_text(self._get_prompt_string(), "prompt")
-            self._append_text(cmd + "\n")
-            self._append_text(
-                "Error: No device connected. Detect device first.\n\n", "error"
-            )
-            return
-
-        if mode == device.DeviceMode.ADB_UNAUTHORIZED:
-            self._append_text(self._get_prompt_string(), "prompt")
-            self._append_text(cmd + "\n")
-            self._append_text(
-                "Error: ADB not authorized. Accept the USB debugging prompt on the device.\n\n",
-                "error",
-            )
-            return
-
-        if mode == device.DeviceMode.CDROM:
-            self._append_text(self._get_prompt_string(), "prompt")
-            self._append_text(cmd + "\n")
-            self._append_text(
-                "Error: Device is in CDROM mode. Switch to Diag or ADB first.\n\n",
-                "error",
-            )
-            return
-
-        self._busy = True
-        self._set_status(f"Executing: {cmd}")
-        self.cmd_entry.configure(state="disabled")
-
-        # Append 2>&1 to capture stderr
-        full_cmd = f"{cmd} 2>&1"
-
-        def _exec():
-            try:
-                # Probe diag user on first use (before printing prompt)
-                if mode == device.DeviceMode.DIAG and not self._diag_user_probed:
-                    self._diag_user_probed = True
-                    try:
-                        id_out = diag.exec_command("id 2>&1")
-                        if "uid=0(root)" in id_out:
-                            self._diag_user = "root"
-                        elif "uid=" in id_out:
-                            start = id_out.index("(") + 1
-                            end = id_out.index(")")
-                            self._diag_user = id_out[start:end]
-                    except Exception:
-                        pass
-
-                # Now print the prompt (with correct user after probe)
-                self.after(0, lambda: self._print_prompt_and_cmd(cmd))
-
-                if mode == device.DeviceMode.ADB:
-                    output = device.adb_shell(full_cmd)
-                else:  # DIAG
-                    output = diag.exec_command(full_cmd)
-                self.after(0, lambda: self._show_output(output))
-            except Exception as e:
-                msg = f"Error: {e}"
-                self.after(0, lambda: self._show_output(msg, is_error=True))
-
-        threading.Thread(target=_exec, daemon=True).start()
-
-    def _print_prompt_and_cmd(self, cmd: str):
-        self._update_prompt()
-        self._append_text(self._get_prompt_string(), "prompt")
-        self._append_text(cmd + "\n")
-
-    def _show_output(self, output: str, is_error: bool = False):
-        self._busy = False
-        self.cmd_entry.configure(state="normal")
-        self.cmd_entry.focus_set()
-
-        if output:
-            # Ensure trailing newline
-            if not output.endswith("\n"):
-                output += "\n"
-            tag = "error" if is_error else None
-            self._append_text(output, tag)
-        self._append_text("\n")
-        self._set_status("Ready")
-
-    def _history_up(self, event=None):
-        if not self._history:
+        command = self.cmd_entry.get().strip()
+        # While something else runs, keep the text so it can be sent afterwards
+        if not command or self.session.busy or not self._available():
             return "break"
-        if self._history_idx == -1:
-            self._history_idx = len(self._history) - 1
-        elif self._history_idx > 0:
-            self._history_idx -= 1
-        self.cmd_entry.delete(0, "end")
-        self.cmd_entry.insert(0, self._history[self._history_idx])
+
+        self.cmd_entry.set("")
+        if not self._history or self._history[-1] != command:
+            self._history.append(command)
+        self._history_index = len(self._history)
+
+        execute = (
+            device.adb_shell if self.session.mode == Mode.ADB else diag.exec_command
+        )
+        self._write(f"{self._prompt()} ", "prompt")
+        self._write(f"{command}\n")
+        self._running = True
+        self.session.run(
+            "Running command",
+            lambda: execute(f"{command} 2>&1"),  # Capture stderr too
+            self._on_output,
+            lambda message: self._on_output(f"Command failed: {message}", "err"),
+        )
         return "break"
 
-    def _history_down(self, event=None):
-        if not self._history or self._history_idx == -1:
+    def _on_output(self, output: str, *tags: str):
+        self._running = False
+        output = (output or "").rstrip("\n")
+        self._write(f"{output}\n\n" if output else "\n", *tags)
+        self.session.set_status("Ready")
+
+    def _stop_waiting(self):
+        """Give the app back when a command such as logcat never finishes."""
+        self._running = False
+        self._write("Stopped waiting. It may still be running on the device.\n\n", "info")
+        self.session.abandon("Stopped waiting for the command")
+
+    # -- Output --------------------------------------------------------------
+
+    def _write(self, text: str, *tags: str):
+        self.output.write(text, *tags)
+        self.output.text.see("end")
+
+    def _clear_output(self):
+        self.output.clear()
+        self.focus_input()
+
+    def _copy_output(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.output.selected_or_all())
+        self.session.set_status("Shell output copied")
+
+    def _redirect_key(self, event):
+        # Skip shortcuts: Control, or Alt/Command (that bit is NumLock on Windows)
+        held = 0x4 if sys.platform == "win32" else 0xC
+        if event.char and event.char.isprintable() and not event.state & held:
+            self.focus_input()
+            self.cmd_entry.insert("insert", event.char)
             return "break"
-        if self._history_idx < len(self._history) - 1:
-            self._history_idx += 1
-            self.cmd_entry.delete(0, "end")
-            self.cmd_entry.insert(0, self._history[self._history_idx])
-        else:
-            self._history_idx = -1
-            self.cmd_entry.delete(0, "end")
+
+    def _redirect_paste(self, event=None):
+        self.focus_input()
+        self.cmd_entry.paste()
+        return "break"
+
+    # -- History -------------------------------------------------------------
+
+    def _browse_history(self, offset: int):
+        index = self._history_index + offset
+        if 0 <= index <= len(self._history):
+            if self._history_index == len(self._history):
+                self._draft = self.cmd_entry.get()
+            self._history_index = index
+            at_end = index == len(self._history)
+            self.cmd_entry.set(self._draft if at_end else self._history[index])
         return "break"

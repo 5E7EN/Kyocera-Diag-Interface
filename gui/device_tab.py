@@ -1,394 +1,354 @@
-"""Device tab: mode detection, switching, and probe."""
+"""Device tab: current mode, mode switching, and details read in Diag mode."""
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, messagebox
-import threading
 
 from . import styles
-from core import device, diag
+from .session import Mode
+from .widgets import (
+    Card,
+    Notice,
+    Page,
+    TextArea,
+    Tooltip,
+    WrapLabel,
+    set_enabled,
+    set_visible,
+)
+
+FASTBOOT_EXIT_COMMANDS = "fastboot erase chkcode\nfastboot reboot"
+
+GUIDE_STEPS = (
+    "Enable USB Debugging on the device "
+    "(Settings > Developer Options > USB Debugging).",
+    "Connect the device via USB and authorize the debugging prompt.",
+    "Click Detect Device to identify the current mode.",
+    "Click Switch to Diag Mode. The device moves from ADB to CDROM to Diag.",
+)
+
+MODE_DETAILS = {
+    Mode.DISCONNECTED: "No Kyocera device detected. Check USB connection.",
+    Mode.ADB: "USB debugging authorized.",
+    Mode.ADB_UNAUTHORIZED: "Accept the USB debugging prompt on the device, "
+    "then detect it again.",
+    Mode.CDROM: "Ready to switch to Diag mode.",
+    Mode.DIAG: "Shell, SELinux and File Pull are available.",
+}
 
 
-class DeviceTab(ttk.Frame):
+def confirm_reboot(session):
+    if messagebox.askyesno("Reboot", "Reboot the device?"):
+        session.reboot()
+
+
+class StepTracker(tk.Canvas):
+    """Draws the ADB -> CDROM -> Diag path with the current step highlighted."""
+
+    STEPS = ("ADB", "CDROM", "Diag")
+    RADIUS = 7
+
     def __init__(self, parent):
-        super().__init__(parent)
-        self._status_var = None
-        self.current_mode = device.DeviceMode.DISCONNECTED
-        self.device_model = "device"
-        self._build_ui()
-
-    def set_status_var(self, var: tk.StringVar):
-        self._status_var = var
-
-    def _set_status(self, msg: str):
-        if self._status_var:
-            self._status_var.set(msg)
-
-    def _build_ui(self):
-        # -- Info banner --
-        info_frame = ttk.LabelFrame(self, text=" Getting Started ", padding=12)
-        info_frame.pack(fill="x", padx=16, pady=(16, 8))
-
-        info_text = (
-            "1. Enable USB Debugging on the device (Settings > Developer Options > USB Debugging)\n"
-            "2. Connect device via USB and authorize the debugging prompt\n"
-            "3. Click 'Detect Device' to identify the current mode\n"
-            "4. Use 'Switch to Diag Mode' to transition: ADB -> CDROM -> Diag"
+        self._max_width, line_height = styles.text_size(75, 1)
+        super().__init__(
+            parent,
+            bg=styles.BG_MID,
+            highlightthickness=0,
+            width=300,
+            height=2 * self.RADIUS + line_height + 10,
         )
-        ttk.Label(
-            info_frame,
-            text=info_text,
-            foreground=styles.FG_SECONDARY,
-            wraplength=700,
-            justify="left",
-        ).pack(anchor="w")
+        self._current = None
+        self._color = styles.ACCENT
+        self.bind("<Configure>", lambda e: self._draw())
 
-        ttk.Label(
-            info_frame,
-            text="Note: Diag switching has only been tested on E4610 and E4810 devices.",
-            foreground=styles.WARNING,
-            justify="left",
-        ).pack(anchor="w", pady=(8, 0))
+    def set_step(self, index, color):
+        """Highlight a step by index, or none of them when index is None."""
+        self._current = index
+        self._color = color
+        self._draw()
 
-        # -- Device status --
-        status_frame = ttk.LabelFrame(self, text=" Device Status ", padding=16)
-        status_frame.pack(fill="x", padx=16, pady=8)
+    def _draw(self):
+        self.delete("all")
+        r = self.RADIUS
+        y = r + 2
+        margin = styles.text_size(5, 1)[0]
+        span = min(self.winfo_width(), self._max_width) - 2 * margin
+        xs = [margin + span * i / (len(self.STEPS) - 1) for i in range(len(self.STEPS))]
+        current = -1 if self._current is None else self._current
 
-        row = ttk.Frame(status_frame)
-        row.pack(fill="x", pady=(0, 8))
+        for i in range(len(xs) - 1):
+            color = styles.FG_DIM if i < current else styles.BORDER
+            self.create_line(xs[i] + r + 6, y, xs[i + 1] - r - 6, y, fill=color, width=2)
 
-        ttk.Label(row, text="Current Mode:", style="Heading.TLabel").pack(side="left")
-        self.mode_label = ttk.Label(row, text="Unknown", font=styles.FONT_HEADING)
-        self.mode_label.pack(side="left", padx=(12, 0))
+        for i, (x, name) in enumerate(zip(xs, self.STEPS)):
+            fill = outline = styles.FG_DIM  # Already passed
+            text, font = styles.FG_DIM, styles.FONT_NORMAL
+            if i == current:
+                fill = outline = self._color
+                text, font = styles.FG_PRIMARY, styles.FONT_BOLD
+            elif i > current:
+                fill, outline = styles.BG_MID, styles.FG_DISABLED
+            self.create_oval(
+                x - r, y - r, x + r, y + r, fill=fill, outline=outline, width=2
+            )
+            self.create_text(x, y + r + 5, text=name, fill=text, font=font, anchor="n")
 
-        self.mode_detail = ttk.Label(status_frame, text="", style="Dim.TLabel")
-        self.mode_detail.pack(anchor="w")
 
-        # Buttons
-        btn_frame = ttk.Frame(status_frame)
-        btn_frame.pack(fill="x", pady=(12, 0))
+class InfoTable(TextArea):
+    """Label and value rows. Values stay selectable so they can be copied."""
 
+    INSET = 12
+
+    def __init__(self, parent):
+        super().__init__(parent, font=styles.FONT_NORMAL, padx=0, pady=0)
+        self.add_tag("row", lmargin1=self.INSET, spacing1=5, spacing3=5)
+        self.add_tag("shaded", background=styles.BG_MID)
+        self.add_tag("label", foreground=styles.FG_DIM)
+        self.add_tag("ok", foreground=styles.SUCCESS)
+        self.add_tag("err", foreground=styles.ERROR)
+
+    def show_message(self, text: str, kind: str = "label"):
+        self.clear()
+        self.write(text, "row", kind)
+
+    def show_rows(self, summary: str, kind: str, rows: list):
+        """Show a summary line, then (label, value or None if unreadable) rows."""
+        font = tkfont.Font(font=styles.FONT_NORMAL)
+        column = self.INSET + max(font.measure(label) for label, _ in rows) + 24
+        self.text.configure(tabs=(column,))
+        self.add_tag("value", lmargin2=column)
+
+        self.show_message(summary + "\n", kind)
+        for i, (label, value) in enumerate(rows):
+            shade = ("shaded",) if i % 2 else ()
+            self.write(f"{label}\t", "row", "label", *shade)
+            if value is None:
+                self.write("Could not read\n", "row", "value", "err", *shade)
+            else:
+                self.write(f"{value}\n", "row", "value", *shade)
+
+
+class DeviceTab(Page):
+    def __init__(self, parent, session):
+        super().__init__(parent)
+        self.session = session
+        self._shown_info = None
+        self._build_status_card()
+
+        # Below the status card, only one of these shows at a time
+        self.fastboot_notice = self.add(self._build_fastboot_notice())
+        self.guide_card = self.add(self._build_guide())
+        self.info_card = self.add(self._build_info_card(), expand=True)
+
+        session.subscribe(self._render)
+
+    def _build_status_card(self):
+        card = self.add(Card(self.content))
+        body = card.body
+
+        self.mode_label = ttk.Label(body, style="Card.Heading.TLabel")
+        self.mode_label.grid(row=0, sticky="w")
+        self.detail_label = WrapLabel(body, style="Card.TLabel")
+        self.detail_label.grid(row=1, sticky="ew", pady=(2, 10))
+        self.tracker = StepTracker(body)
+        self.tracker.grid(row=2, sticky="ew")
+
+        buttons = ttk.Frame(body, style="Card.TFrame")
+        buttons.grid(row=3, sticky="ew", pady=(10, 0))
         self.detect_btn = ttk.Button(
-            btn_frame,
+            buttons,
             text="Detect Device",
             style="Accent.TButton",
-            command=self.refresh_status,
+            command=self.session.detect,
         )
-        self.detect_btn.pack(side="left", padx=(0, 8))
-
         self.switch_btn = ttk.Button(
-            btn_frame, text="Switch to Diag Mode", command=self._switch_to_diag
+            buttons,
+            text="Switch to Diag Mode",
+            style="Accent.TButton",
+            command=self.session.switch_to_diag,
         )
-
         self.adb_btn = ttk.Button(
-            btn_frame, text="Switch to ADB Mode (Regular)", command=self._switch_to_adb
+            buttons, text="Switch to ADB Mode", command=self._explain_adb_switch
         )
-
-        self.mode_sep = tk.Frame(btn_frame, width=1, bg=styles.BORDER)
-
         self.reboot_btn = ttk.Button(
-            btn_frame,
-            text="Reboot Device",
-            style="Success.TButton",
-            command=self._reboot_device,
+            buttons, text="Reboot Device", command=lambda: confirm_reboot(self.session)
         )
+        for column, button in enumerate(
+            (self.detect_btn, self.switch_btn, self.adb_btn, self.reboot_btn)
+        ):
+            button.grid(row=0, column=column, padx=(0, 8))
 
-        self.fastboot_sep = tk.Frame(btn_frame, width=1, bg=styles.BORDER)
-
+        # Fastboot sits alone on the right: leaving it needs extra commands
+        buttons.columnconfigure(4, weight=1)
         self.fastboot_btn = ttk.Button(
-            btn_frame,
+            buttons,
             text="Reboot to Fastboot",
-            state="disabled",
-            command=self._reboot_to_fastboot,
+            style="Danger.TButton",
+            command=self._confirm_fastboot,
         )
-        self._fastboot_tooltip = styles.Tooltip(
-            self.fastboot_btn, "Enable diag mode first"
+        self.fastboot_btn.grid(row=0, column=4, sticky="e")
+        self.fastboot_tip = Tooltip(self.fastboot_btn)
+
+        self.tested_note = WrapLabel(
+            body,
+            text="Diag switching has only been tested on E4610 and E4810 devices.",
+            style="Card.TLabel",
+            foreground=styles.WARNING,
         )
+        self.tested_note.grid(row=4, sticky="ew", pady=(8, 0))
 
-        # -- Probe section --
-        probe_frame = ttk.LabelFrame(self, text=" Diag Status", padding=16)
-        probe_frame.pack(fill="both", expand=True, padx=16, pady=8)
-
-        self.probe_btn = ttk.Button(
-            probe_frame, text="Refresh", style="Accent.TButton", command=self._run_probe
+    def _build_fastboot_notice(self):
+        notice = Notice(
+            self.content,
+            "Your device is booting to fastboot. It will NOT boot normally again "
+            f"until you run:\n\n{FASTBOOT_EXIT_COMMANDS}",
+            styles.ERROR,
         )
-        self.probe_btn.pack(anchor="w", pady=(0, 8))
+        ttk.Button(
+            notice.body,
+            text="Copy commands",
+            style="Small.TButton",
+            command=self._copy_fastboot_commands,
+        ).pack(anchor="w", pady=(8, 0))
+        return notice
 
-        text_frame = ttk.Frame(probe_frame)
-        text_frame.pack(fill="both", expand=True)
+    def _build_guide(self):
+        card = Card(self.content, "Getting started")
+        for number, step in enumerate(GUIDE_STEPS, start=1):
+            row = ttk.Frame(card.body, style="Card.TFrame")
+            row.pack(fill="x", pady=2)
+            ttk.Label(
+                row, text=str(number), style="Card.TLabel", foreground=styles.ACCENT
+            ).pack(side="left", anchor="n", padx=(0, 10))
+            WrapLabel(row, text=step, style="Card.TLabel").pack(
+                side="left", fill="x", expand=True
+            )
+        return card
 
-        self.probe_text = styles.make_text_widget(
-            text_frame, state="disabled", height=10
+    def _build_info_card(self):
+        card = Card(self.content, "Device info")
+        self.refresh_btn = ttk.Button(
+            card.header,
+            text="Refresh",
+            style="Small.TButton",
+            command=self.session.refresh_info,
         )
-        self.probe_text.pack(side="left", fill="both", expand=True)
+        self.refresh_btn.pack(side="right")
+        self.info_table = InfoTable(card.body)
+        self.info_table.pack(fill="both", expand=True)
+        return card
 
-        sb = styles.make_scrollbar(text_frame, self.probe_text)
-        sb.pack(side="right", fill="y")
+    # -- Rendering -----------------------------------------------------------
 
-    def refresh_status(self):
-        """Detect device mode in background thread."""
-        self.detect_btn.configure(state="disabled")
-        self._set_status("Detecting device...")
+    def _render(self):
+        session = self.session
+        mode = session.mode
+        idle = not session.busy
+        connected = mode != Mode.DISCONNECTED
+        authorized = connected and mode != Mode.ADB_UNAUTHORIZED
 
-        def _detect():
-            mode = device.detect_mode()
-            model = "device"
-            if mode == device.DeviceMode.ADB:
-                model = device.get_device_model_adb()
-            elif mode == device.DeviceMode.DIAG:
-                model = device.get_device_model_diag()
-            self.after(0, lambda: self._update_mode(mode, model))
+        title = session.mode_name
+        if session.model:
+            title += f"  ·  {session.model}"
+        self.mode_label.configure(text=title, foreground=session.mode_color)
+        text, kind = session.detail or (MODE_DETAILS[mode], "")
+        self.detail_label.configure(text=text, foreground=styles.KIND_COLORS[kind])
 
-        threading.Thread(target=_detect, daemon=True).start()
-
-    def _update_mode(self, mode: device.DeviceMode, model: str = "device"):
-        self.current_mode = mode
-        self.device_model = model
-        self.detect_btn.configure(state="normal")
-
-        mode_info = {
-            device.DeviceMode.DISCONNECTED: (
-                "Disconnected",
-                styles.ERROR,
-                "No Kyocera device detected. Check USB connection.",
-            ),
-            device.DeviceMode.ADB: (
-                "ADB Mode",
-                styles.SUCCESS,
-                f"Model: {model} | VID:PID 0482:0A9B | ADB authorized",
-            ),
-            device.DeviceMode.ADB_UNAUTHORIZED: (
-                "ADB Unauthorized",
-                styles.ERROR,
-                "Device connected but ADB not authorized. "
-                "Accept the USB debugging prompt on the device.",
-            ),
-            device.DeviceMode.CDROM: (
-                "CDROM Mode",
-                styles.WARNING,
-                "VID:PID 0482:0A8F | Ready for diag init SCSI command",
-            ),
-            device.DeviceMode.DIAG: (
-                "Diag Mode",
-                styles.ACCENT,
-                f"Model: {model} | VID:PID 0482:0A9D",
-            ),
+        steps = {
+            Mode.ADB: 0,
+            Mode.ADB_UNAUTHORIZED: 0,
+            Mode.CDROM: 1,
+            Mode.DIAG: 2,
         }
+        self.tracker.set_step(steps.get(mode), session.mode_color)
 
-        label, color, detail = mode_info[mode]
-        self.mode_label.configure(text=label, foreground=color)
-        self.mode_detail.configure(text=detail)
+        can_switch = mode in (Mode.ADB, Mode.CDROM)
+        set_visible(self.detect_btn, not authorized)
+        set_visible(self.switch_btn, can_switch)
+        set_visible(self.tested_note, can_switch)
+        set_visible(self.adb_btn, session.in_diag)
+        set_visible(self.reboot_btn, mode in (Mode.ADB, Mode.DIAG))
+        set_visible(self.fastboot_btn, authorized)
+        for button in (self.detect_btn, self.switch_btn, self.adb_btn, self.reboot_btn):
+            set_enabled(button, idle)
+        set_enabled(self.fastboot_btn, idle and session.in_diag)
+        self.fastboot_tip.text = "" if session.in_diag else "Switch to Diag mode first"
 
-        # Show/hide switch buttons based on mode
-        if mode in (device.DeviceMode.ADB, device.DeviceMode.CDROM):
-            self.switch_btn.pack(after=self.detect_btn, side="left", padx=(0, 8))
-            self.switch_btn.configure(state="normal")
+        set_visible(self.fastboot_notice, session.in_fastboot)
+        set_visible(self.guide_card, not authorized and not session.in_fastboot)
+        set_visible(self.info_card, session.in_diag)
+        set_enabled(self.refresh_btn, idle)
+        self._render_info()
+
+    def _render_info(self):
+        session = self.session
+        if session.info is None:
+            if session.info_error:
+                self.info_table.show_message(
+                    f"Could not read the device: {session.info_error}", "err"
+                )
+            else:
+                self.info_table.show_message("Reading device info...")
+        elif session.info is not self._shown_info:
+            self._show_values(session.info.values)
+        self._shown_info = session.info
+
+    def _show_values(self, values: dict):
+        def _text(result):
+            if not result["ok"]:
+                return None
+            return result["value"] + (" (cut short)" if result.get("truncated") else "")
+
+        reset = values["reset_status"]
+        flags = values["factory_cmdline"]
+
+        def _flag(name):
+            return ("On" if flags[name] else "Off") if flags["ok"] else None
+
+        rows = [
+            ("Build ID", _text(values["build_id"])),
+            ("Product model", _text(values["product"])),
+            ("Factory mode", _flag("kcfactory")),
+            ("Factory mount", _flag("kcmount")),
+            ("SELinux permissive", _flag("kcpermissive")),
+            ("Factory flags", f"{flags['flags']:#010x}" if flags["ok"] else None),
+            ("Reset status", str(reset["dnand_status"]) if reset["ok"] else None),
+            ("Reset data", f"{reset['reset_data']:#010x}" if reset["ok"] else None),
+        ]
+        if values["all_ok"]:
+            self.info_table.show_rows("Everything read successfully", "ok", rows)
         else:
-            self.switch_btn.pack_forget()
+            self.info_table.show_rows(
+                "Some values could not be read. Do not write anything to the device, "
+                "including SELinux changes.",
+                "err",
+                rows,
+            )
 
-        if mode == device.DeviceMode.DIAG:
-            self.adb_btn.pack(after=self.detect_btn, side="left", padx=(0, 8))
-            self.adb_btn.configure(state="normal")
-        else:
-            self.adb_btn.pack_forget()
+    # -- Actions -------------------------------------------------------------
 
-        # Reboot available in ADB and DIAG modes
-        if mode in (device.DeviceMode.ADB, device.DeviceMode.DIAG):
-            self.reboot_btn.pack(side="left", padx=(0, 8))
-            self.reboot_btn.configure(state="normal")
-            self.mode_sep.pack(before=self.reboot_btn, side="left", fill="y", padx=(0, 8), pady=6)
-        else:
-            self.mode_sep.pack_forget()
-            self.reboot_btn.pack_forget()
-
-        # Reboot to Fastboot - always shown, enabled only in diag mode
-        if mode in (device.DeviceMode.ADB, device.DeviceMode.DIAG):
-            self.fastboot_btn.pack(after=self.reboot_btn, side="left")
-        else:
-            self.fastboot_btn.pack(side="left")
-        if mode == device.DeviceMode.DIAG:
-            self.fastboot_btn.configure(state="normal")
-            self.fastboot_btn.unbind("<Enter>")
-            self.fastboot_btn.unbind("<Leave>")
-        else:
-            self.fastboot_btn.configure(state="disabled")
-            self.fastboot_btn.bind("<Enter>", self._fastboot_tooltip._show)
-            self.fastboot_btn.bind("<Leave>", self._fastboot_tooltip._hide)
-
-        # Enable/disable probe button, auto-probe if entering diag mode
-        self.probe_btn.configure(
-            state="normal" if mode == device.DeviceMode.DIAG else "disabled"
-        )
-        if mode == device.DeviceMode.DIAG:
-            self.after(100, self._run_probe)
-
-        self._set_status(f"Device: {label}")
-
-    def _switch_to_diag(self):
-        self.switch_btn.configure(state="disabled")
-        self.detect_btn.configure(state="disabled")
-        self._set_status("Switching to diag mode...")
-
-        def _do_switch():
-            ok, msg = device.switch_to_diag()
-            mode = device.detect_mode()
-            model = self.device_model
-            self.after(0, lambda: self._on_switch_done(ok, msg, mode, model))
-
-        threading.Thread(target=_do_switch, daemon=True).start()
-
-    def _switch_to_adb(self):
+    def _explain_adb_switch(self):
         messagebox.showinfo(
             "Switch to ADB Mode",
             "Open your Notifications and select the USB mode notification.\n\n"
-            'Select "Charge only" to switch back to regular ADB mode.',
+            'Select "Charge only" to switch back to regular ADB mode, '
+            "then click Detect.",
         )
 
-    def _reboot_device(self):
-        if not messagebox.askyesno("Confirm", "Reboot the device?"):
-            return
-        self.reboot_btn.configure(state="disabled")
-        self._set_status("Rebooting device...")
-
-        def _do_reboot():
-            try:
-                device.reboot(self.current_mode)
-                self.after(0, lambda: self._update_mode(device.DeviceMode.DISCONNECTED))
-                self.after(0, lambda: self._set_status("Reboot command sent"))
-            except Exception as e:
-                msg = f"Reboot failed: {e}"
-                self.after(0, lambda: self._set_status(msg))
-                self.after(0, lambda: self.reboot_btn.configure(state="normal"))
-
-        threading.Thread(target=_do_reboot, daemon=True).start()
-
-    def _reboot_to_fastboot(self):
-        if not messagebox.askyesno(
+    def _confirm_fastboot(self):
+        if messagebox.askyesno(
             "Reboot to Fastboot",
             "This will reboot your device into fastboot mode.\n\n"
             "To boot back into normal mode once finished, run:\n"
             "  fastboot erase chkcode\n"
             "  fastboot reboot\n\n"
             "Continue?",
+            icon="warning",
+            default="no",
         ):
-            return
-        self.fastboot_btn.configure(state="disabled")
-        self._set_status("Rebooting to fastboot...")
+            self.session.reboot_to_fastboot()
 
-        def _do_fastboot():
-            ok, msg = device.reboot_to_fastboot()
-            self.after(0, lambda: self._on_fastboot_done(ok, msg))
-
-        threading.Thread(target=_do_fastboot, daemon=True).start()
-
-    def _on_fastboot_done(self, ok, msg):
-        color = styles.SUCCESS if ok else styles.ERROR
-        self._set_status("Fastboot reboot sent" if ok else "Fastboot reboot failed")
-        self.mode_detail.configure(text=msg, foreground=color)
-        if ok:
-            self._update_mode(device.DeviceMode.DISCONNECTED)
-            warning = (
-                "[!] Device will boot to fastboot mode.\n"
-                "!!! You will NOT be able to reboot to normal mode until you run:\n"
-                "!!!   fastboot erase chkcode\n"
-                "!!!   fastboot reboot"
-            )
-            self.probe_text.configure(state="normal")
-            self.probe_text.delete("1.0", "end")
-            self.probe_text.tag_configure(
-                "warning",
-                foreground="red",
-                font=("TkDefaultFont", 14, "bold"),
-            )
-            self.probe_text.insert("end", warning + "\n", "warning")
-            self.probe_text.configure(state="disabled")
-        else:
-            self.fastboot_btn.configure(state="normal")
-
-    def _on_switch_done(self, ok, msg, mode, model):
-        self._update_mode(mode, model)
-        color = styles.SUCCESS if ok else styles.ERROR
-        self._set_status(msg)
-        # Flash the detail label with result
-        self.mode_detail.configure(text=msg, foreground=color)
-
-    def _run_probe(self):
-        self.probe_btn.configure(state="disabled")
-        self._set_status("Running probe...")
-
-        def _do_probe():
-            try:
-                results = diag.probe()
-                self.after(0, lambda: self._show_probe(results))
-            except ConnectionError as e:
-                msg = str(e)
-                self.after(0, lambda: self._show_probe_error(msg))
-
-        threading.Thread(target=_do_probe, daemon=True).start()
-
-    def _show_probe(self, results: dict):
-        self.probe_btn.configure(state="normal")
-        self.probe_text.configure(state="normal")
-        self.probe_text.delete("1.0", "end")
-
-        # Build label->value rows, then pad labels to align values
-        rows = []
-
-        r = results["build_id"]
-        trunc = " [TRUNCATED]" if r.get("truncated") else ""
-        rows.append(("Build ID", r["value"] + trunc if r["ok"] else "FAILED"))
-
-        r = results["product"]
-        trunc = " [TRUNCATED]" if r.get("truncated") else ""
-        rows.append(("Product Model", r["value"] + trunc if r["ok"] else "FAILED"))
-
-        r = results["reset_status"]
-        if r["ok"]:
-            rows.append(
-                (
-                    "DNAND Reset",
-                    f"status={r['dnand_status']}  data={r['reset_data']:#010x}",
-                )
-            )
-        else:
-            rows.append(("DNAND Reset", "FAILED"))
-
-        r = results["factory_cmdline"]
-        if r["ok"]:
-            val = (
-                f"kcfactory={'Y' if r['kcfactory'] else 'N'}  "
-                f"kcmount={'Y' if r['kcmount'] else 'N'}  "
-                f"kcpermissive={'Y' if r['kcpermissive'] else 'N'}  "
-                f"(raw={r['flags']:#010x})"
-            )
-            rows.append(("Factory Cmdline", val))
-        else:
-            rows.append(("Factory Cmdline", "FAILED"))
-
-        # Use tab to align values; set tab stop wide enough for longest label
-        import tkinter.font as tkfont
-
-        font_obj = tkfont.Font(font=self.probe_text.cget("font"))
-        longest = max(font_obj.measure(label + ":  ") for label, _ in rows)
-        self.probe_text.configure(tabs=(longest,))
-
-        for label, value in rows:
-            self.probe_text.insert("end", f"{label}:\t{value}\n")
-
-        self.probe_text.insert("end", "\n")
-        if results["all_ok"]:
-            self.probe_text.insert("end", "All reads OK\n")
-        else:
-            self.probe_text.insert(
-                "end", "[!] One or more reads failed - do not attempt DNAND write\n"
-            )
-
-        self.probe_text.configure(state="disabled")
-        self._set_status("Probe complete")
-
-    def _show_probe_error(self, msg: str):
-        self.probe_btn.configure(state="normal")
-        self.probe_text.configure(state="normal")
-        self.probe_text.delete("1.0", "end")
-        self.probe_text.insert("end", f"Error: {msg}\n")
-        self.probe_text.configure(state="disabled")
-        self._set_status("Probe failed")
+    def _copy_fastboot_commands(self):
+        self.clipboard_clear()
+        self.clipboard_append(FASTBOOT_EXIT_COMMANDS)
+        self.session.set_status("Fastboot commands copied")

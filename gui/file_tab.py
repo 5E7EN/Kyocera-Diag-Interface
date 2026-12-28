@@ -1,180 +1,151 @@
 """File pull tab: download files from device via diag shell."""
 
 import os
+import posixpath
 import tkinter as tk
-from tkinter import ttk, filedialog
-import threading
+from tkinter import ttk, filedialog, messagebox
 
 from . import styles
-from core import device, diag
+from .widgets import Card, Entry, Notice, Page, WrapLabel, set_enabled, set_visible
+from core import diag
 
 
-class FileTab(ttk.Frame):
-    def __init__(self, parent, device_tab):
-        super().__init__(parent)
-        self.device_tab = device_tab
-        self._status_var = None
-        self._build_ui()
-
-    def set_status_var(self, var: tk.StringVar):
-        self._status_var = var
-
-    def _set_status(self, msg: str):
-        if self._status_var:
-            self._status_var.set(msg)
-
-    def _build_ui(self):
-        # Header
-        header = ttk.Frame(self, padding=(16, 16, 16, 8))
-        header.pack(fill="x")
-
-        ttk.Label(header, text="File Pull", style="Heading.TLabel").pack(anchor="w")
-        file_desc = ttk.Label(
-            header,
-            text="Download files from the device using chunked base64 over the diag shell. "
-            'Requires diag mode. Large files may take a while. Access level is same as "Shell" user.',
-            foreground=styles.FG_DIM,
-            justify="left",
+class FileTab(Page):
+    def __init__(self, parent, session):
+        super().__init__(
+            parent,
+            "Download files from the device, with the same access as the Shell tab's "
+            "user. Large files may take a while.",
         )
-        file_desc.pack(anchor="w", fill="x", pady=(4, 0))
+        self.session = session
+        self._pulling = False
+        self._approved_path = ""  # Chosen in the dialog, which confirms overwrites
 
-        # Path inputs
-        paths_frame = ttk.LabelFrame(self, text=" Paths ", padding=16)
-        paths_frame.pack(fill="x", padx=16, pady=8)
+        self.diag_notice = self.add(Notice(self.content))
+        body = self.add(Card(self.content)).body
 
-        # Remote path
-        ttk.Label(paths_frame, text="Remote path (on device):").pack(anchor="w")
-        self.remote_entry = tk.Entry(
-            paths_frame,
-            font=styles.FONT_TERMINAL,
-            bg=styles.BG_ENTRY,
-            fg=styles.FG_PRIMARY,
-            insertbackground=styles.FG_PRIMARY,
-            relief="flat",
+        ttk.Label(body, text="File on the device", style="Card.TLabel").pack(anchor="w")
+        self.remote_entry = Entry(body, placeholder="/path/on/device")
+        self.remote_entry.pack(fill="x", pady=(4, 10))
+        self.remote_entry.set("/vendor/bin/kdiag_common")
+
+        ttk.Label(body, text="Save to", style="Card.TLabel").pack(anchor="w")
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.pack(fill="x", pady=(4, 12))
+        ttk.Button(row, text="Browse...", command=self._browse).pack(
+            side="right", padx=(8, 0), fill="y"
         )
-        self.remote_entry.pack(fill="x", ipady=6, pady=(4, 12))
-        self.remote_entry.insert(0, "/vendor/bin/kdiag_common")
+        self.local_entry = Entry(row, placeholder="Leave empty to choose when pulling")
+        self.local_entry.pack(side="left", fill="both", expand=True)
 
-        # Local path
-        ttk.Label(paths_frame, text="Save to local:").pack(anchor="w")
-        local_row = ttk.Frame(paths_frame)
-        local_row.pack(fill="x", pady=(4, 0))
-
-        self.local_entry = tk.Entry(
-            local_row,
-            font=styles.FONT_TERMINAL,
-            bg=styles.BG_ENTRY,
-            fg=styles.FG_PRIMARY,
-            insertbackground=styles.FG_PRIMARY,
-            relief="flat",
-        )
-        self.local_entry.pack(side="left", fill="x", expand=True, ipady=6)
-        # self.local_entry.insert(0, "")
-
-        browse_btn = ttk.Button(local_row, text="Browse...", command=self._browse)
-        browse_btn.pack(side="right", padx=(8, 0))
-
-        # Progress
-        progress_frame = ttk.Frame(self, padding=(16, 8))
-        progress_frame.pack(fill="x")
-
-        self.progress_var = tk.DoubleVar(value=0)
-        self.progress_bar = ttk.Progressbar(
-            progress_frame, variable=self.progress_var, maximum=100, mode="determinate"
-        )
-        self.progress_bar.pack(fill="x")
-
-        self.progress_label = ttk.Label(progress_frame, text="", style="Dim.TLabel")
-        self.progress_label.pack(anchor="w", pady=(4, 0))
-
-        # Buttons
-        btn_frame = ttk.Frame(self, padding=(16, 8))
-        btn_frame.pack(fill="x")
-
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.pack(fill="x")
         self.pull_btn = ttk.Button(
-            btn_frame, text="Pull File", style="Accent.TButton", command=self._pull
+            row, text="Pull File", style="Accent.TButton", command=self._pull
         )
         self.pull_btn.pack(side="left")
-
-        # Log
-        log_frame = ttk.LabelFrame(self, text=" Log ", padding=8)
-        log_frame.pack(fill="both", expand=True, padx=16, pady=8)
-
-        text_container = ttk.Frame(log_frame)
-        text_container.pack(fill="both", expand=True)
-
-        self.log_text = styles.make_text_widget(
-            text_container, state="disabled", height=6
+        self.progress = ttk.Frame(row, style="Card.TFrame")
+        self.progress_label = ttk.Label(self.progress, style="Card.Dim.TLabel")
+        self.progress_label.pack(side="right", padx=(14, 0))
+        self.progress_var = tk.DoubleVar(value=0)
+        ttk.Progressbar(self.progress, variable=self.progress_var, maximum=100).pack(
+            side="left", fill="x", expand=True
         )
-        self.log_text.pack(side="left", fill="both", expand=True)
 
-        self.log_text.tag_configure("ok", foreground=styles.SUCCESS)
-        self.log_text.tag_configure("err", foreground=styles.ERROR)
+        self.result_label = WrapLabel(body, style="Card.TLabel")
 
-        sb = styles.make_scrollbar(text_container, self.log_text)
-        sb.pack(side="right", fill="y")
+        for entry in (self.remote_entry, self.local_entry):
+            entry.bind("<Return>", lambda e: self._pull())
+        session.subscribe(self._render)
 
-    def _log(self, msg: str, tag: str = None):
-        self.log_text.configure(state="normal")
-        if tag:
-            self.log_text.insert("end", msg + "\n", tag)
+    def _render(self):
+        session = self.session
+        set_visible(self.diag_notice, not session.in_diag)
+        if not session.in_diag:
+            self.diag_notice.set_text(
+                f"Requires Diag mode. Current state: {session.mode_name}. "
+                "Switch modes in the Device tab."
+            )
+        set_enabled(self.pull_btn, session.in_diag and not session.busy)
+        if self._pulling:
+            self.progress.pack(side="left", fill="x", expand=True, padx=(14, 0))
         else:
-            self.log_text.insert("end", msg + "\n")
-        self.log_text.configure(state="disabled")
-        self.log_text.see("end")
+            self.progress.pack_forget()
 
-    def _browse(self):
-        path = filedialog.asksaveasfilename(title="Save file as")
-        if path:
-            self.local_entry.delete(0, "end")
-            self.local_entry.insert(0, path)
+    def _show_result(self, text: str = "", kind: str = ""):
+        self.result_label.configure(text=text, foreground=styles.KIND_COLORS[kind])
+        if text:
+            self.result_label.pack(fill="x", pady=(10, 0))
+        else:
+            self.result_label.pack_forget()
+
+    def _browse(self) -> bool:
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save file as",
+            initialfile=posixpath.basename(self.remote_entry.get().strip()),
+            filetypes=[("All files", "*")],
+        )
+        if not path:
+            return False
+        self.local_entry.set(path)
+        self._approved_path = path
+        return True
 
     def _pull(self):
-        if self.device_tab.current_mode != device.DeviceMode.DIAG:
-            self._log("Device must be in Diag mode to pull files", "err")
-            self._set_status("File pull: Diag mode required")
+        if self.session.busy or not self.session.in_diag:
             return
-
         remote = self.remote_entry.get().strip()
-        local = self.local_entry.get().strip()
-        if not remote or not local:
-            self._log("Both remote and local paths are required", "err")
+        if not remote:
+            self._show_result("Enter the path of a file on the device.", "err")
+            return
+        if not self.local_entry.get().strip() and not self._browse():
             return
 
-        self.pull_btn.configure(state="disabled")
+        entered = self.local_entry.get().strip()
+        local = os.path.expanduser(entered)
+        if os.path.isdir(local):
+            local = os.path.join(local, posixpath.basename(remote))
+        if (
+            os.path.exists(local)
+            and entered != self._approved_path
+            and not messagebox.askyesno(
+                "Replace file", f"{local} already exists.\n\nReplace it?", default="no"
+            )
+        ):
+            return
+        self._approved_path = ""
+
+        self._pulling = True
         self.progress_var.set(0)
-        self._log(f"Pulling {remote} -> {local}")
-        self._set_status(f"Pulling {remote}...")
+        self.progress_label.configure(text="Starting...")
+        self._show_result()
 
-        def _progress_cb(offset, total):
-            pct = (offset / total * 100) if total > 0 else 0
-            self.after(0, lambda: self._update_progress(offset, total, pct))
+        def _on_progress(offset, total):  # Called from the job's thread
+            self.session.post(lambda: self._update_progress(offset, total))
 
-        def _do_pull():
-            try:
-                ok = diag.pull_file(remote, local, progress_cb=_progress_cb)
-                self.after(0, lambda: self._on_done(ok, remote, local))
-            except Exception as e:
-                msg = str(e)
-                self.after(0, lambda: self._on_error(msg))
+        self.session.run(
+            f"Pulling {posixpath.basename(remote)}",
+            lambda: diag.pull_file(remote, local, progress_cb=_on_progress),
+            lambda ok: self._on_done(ok, remote, local),
+            lambda message: self._on_failed(remote, message),
+            unsafe_to_close=True,
+        )
 
-        threading.Thread(target=_do_pull, daemon=True).start()
-
-    def _update_progress(self, offset: int, total: int, pct: float):
-        self.progress_var.set(pct)
-        self.progress_label.configure(text=f"{offset:,} / {total:,} bytes ({pct:.1f}%)")
+    def _update_progress(self, offset: int, total: int):
+        percent = offset / total * 100 if total > 0 else 0
+        self.progress_var.set(percent)
+        self.progress_label.configure(text=f"{offset:,} of {total:,} bytes")
 
     def _on_done(self, ok: bool, remote: str, local: str):
-        self.pull_btn.configure(state="normal")
-        if ok:
-            self.progress_var.set(100)
-            self._log(f"Successfully saved to {local}", "ok")
-            self._set_status(f"File pull complete: {local}")
-        else:
-            self._log("File pull failed", "err")
-            self._set_status("File pull failed")
+        if not ok:
+            self._on_failed(remote, "check that the file exists and is readable.")
+            return
+        self._pulling = False
+        self._show_result(f"Saved to {local}", "ok")
+        self.session.set_status("File saved", "ok")
 
-    def _on_error(self, msg: str):
-        self.pull_btn.configure(state="normal")
-        self._log(f"Error: {msg}", "err")
-        self._set_status("File pull failed")
+    def _on_failed(self, remote: str, message: str):
+        self._pulling = False
+        self._show_result(f"Could not pull {remote}: {message}", "err")
+        self.session.set_status("File pull failed", "err")
