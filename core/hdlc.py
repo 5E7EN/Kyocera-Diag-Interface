@@ -49,3 +49,29 @@ def decode(frame: bytes) -> Optional[bytes]:
     if crc16(payload) != rx_crc:
         return None
     return bytes(payload)
+
+
+class StreamDecoder:
+    """Extracts payloads from raw USB reads.
+
+    A read is not a message: it can hold several frames, or only part of one.
+    Use one decoder per exchange so partial frames carry over between reads.
+    """
+
+    def __init__(self):
+        self._partial = b""
+        self.bad_frames = 0
+
+    def feed(self, data: bytes) -> list:
+        """Return the payloads completed by this read, in order."""
+        *frames, self._partial = (self._partial + data).split(bytes([HDLC_FLAG]))
+        payloads = []
+        for frame in frames:
+            if not frame:
+                continue  # Leading or doubled delimiter
+            payload = decode(frame)
+            if payload is None:
+                self.bad_frames += 1
+            else:
+                payloads.append(payload)
+        return payloads

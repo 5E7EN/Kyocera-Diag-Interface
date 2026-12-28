@@ -1,10 +1,14 @@
 """Kyocera Diag USB protocol: packet building, USB I/O, and high-level commands."""
 
 import base64
+import binascii
+import logging
+import os
+import re
+import secrets
 import struct
 import time
-import logging
-from typing import Optional, Tuple
+from typing import Optional
 
 import usb.core
 import usb.util
@@ -53,15 +57,16 @@ def _transact(ep_out, ep_in, pkt: bytes, timeout: float = 2.0) -> Optional[bytes
     """Send HDLC-framed packet, return first matching response."""
     header = pkt[:4]
     ep_out.write(hdlc.encode(pkt))
+    decoder = hdlc.StreamDecoder()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             raw = ep_in.read(16384, timeout=500)
         except usb.core.USBTimeoutError:
             continue
-        payload = hdlc.decode(bytes(raw))
-        if payload and payload[:4] == header:
-            return payload
+        for payload in decoder.feed(bytes(raw)):
+            if payload[:4] == header:
+                return payload
     return None
 
 
@@ -150,9 +155,6 @@ def read_factory_cmdline(ep_out, ep_in) -> dict:
     }
 
 
-# --- Shell execution ---
-
-
 # --- Persistent connection ---
 
 _conn = None  # Cached (dev, iface, ep_out, ep_in)
@@ -209,7 +211,10 @@ def ensure_daemons() -> None:
     A bunch of diag commands (like BlockDevIO) need kc_diag class to be
     active which only happens once this property is set.
     """
-    exec_command("setprop vendor.kc.diag.status start")
+    dev, _, ep_out, ep_in = _get_connection()
+    if not dev:
+        raise ConnectionError("Diag device not found")
+    _exec_shell(ep_out, ep_in, "setprop vendor.kc.diag.status start")
     time.sleep(2)
 
 
@@ -228,46 +233,140 @@ def reboot() -> bool:
         usb.util.dispose_resources(dev)
 
 
+# --- Shell execution ---
+
+MAX_COMMAND_BYTES = 1023
+
+# How the device sends output (measured on an E4810): each time the command writes
+# something it sends one message with a fixed 1,024-byte block, however little was
+# written. Only about 10 fit in its queue, and it drops the rest. So many small
+# writes lose data (toybox's base64 writes line by line), while the same data in
+# one large write is safe.
+#
+# The script therefore captures the output, then prints its size and first piece,
+# each in a single write. If there is more, it saves the output to a temporary
+# file, which exec_command requests piece by piece, repeating any that arrive
+# short. Where no folder is writable, it sends the rest itself with pauses.
+#
+# {tag} marks our lines; the newline after {command} ends a trailing comment.
+PIECE_BYTES = 4096  # Four messages, plus up to four for the markers around it
+_CAPTURE_SCRIPT = (
+    "set +U;o=$({command}\n);n=${{#o}};i=0;p=;umask 77;"
+    f"[ $n -gt {PIECE_BYTES} ]&&"
+    "for d in /data/local/tmp /data/system /cache /data/misc;do "
+    'p=$d/{tag};print -rn -- "$o">$p&&break;rm -f $p;p=;done;'
+    'print -r -- "{tag}:$n:$p";'
+    'while [ $i -lt $n ];do print -r -- "{tag}@$i";'
+    f'print -rn -- "${{{{o:$i:{PIECE_BYTES}}}}}";i=$((i+{PIECE_BYTES}));'
+    '[ -n "$p" ]&&break;[ $i -lt $n ]&&{{ sleep 0.3||sleep 1;}};'
+    'done;print -r -- "{tag}:end"'
+)
+
+_GAP_MARKER = "\n[... output missing here ...]\n"
+
+
+class IncompleteOutput(RuntimeError):
+    """Some of a command's output was lost. What did arrive is in .partial."""
+
+    def __init__(self, received: int, expected: int, partial: str):
+        super().__init__(
+            f"Only {received:,} of {expected:,} bytes of output arrived from the device."
+        )
+        self.partial = partial
+
+
 def exec_command(
     cmd: str, vid: int = KYOCERA_VID, pid: int = PID_DIAG, timeout_s: float = 10.0
 ) -> str:
-    """Execute shell command via diag and return stdout."""
+    """Execute shell command via diag and return its complete stdout.
+
+    timeout_s is how long the command may run before its output starts arriving.
+    Trailing newlines are removed. Raises TimeoutError if the command does not
+    finish in time, and IncompleteOutput if any of its output was lost.
+    """
+    tag = f"kd{secrets.token_hex(4)}"
+    script = _CAPTURE_SCRIPT.format(command=cmd, tag=tag)
+    overhead = len(script.encode()) - len(cmd.encode())
+    if len(script.encode()) > MAX_COMMAND_BYTES:
+        raise ValueError(
+            f"Command too long ({len(cmd.encode())} bytes, "
+            f"max {MAX_COMMAND_BYTES - overhead})"
+        )
+
     dev, _, ep_out, ep_in = _get_connection(vid, pid)
     if not dev:
         raise ConnectionError("Diag device not found")
-    cmd_bytes = cmd.encode()
-    if len(cmd_bytes) > 1023:
-        raise ValueError(f"Command too long ({len(cmd_bytes)} bytes, max 1023)")
-    pkt = _header(CMD_SHELL_OUTPUT) + cmd_bytes + b"\x00"
-    header = pkt[:4]
-    ep_out.write(hdlc.encode(pkt))
+    raw, finished = _read_shell(ep_out, ep_in, script, timeout_s)
 
-    chunks = []
-    consecutive_timeouts = 0
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    # The path is deleted below, so accept only the file this script creates
+    start = re.search(rf"{tag}:(\d+):((?:/[a-z/]+/{tag})?)\n".encode(), raw)
+    if not start:
+        if finished:
+            raise RuntimeError(
+                "The device could not run the command. "
+                "Check for mistakes such as an unclosed quote."
+            )
+        raise TimeoutError(f"The command did not finish within {timeout_s:g} seconds.")
+
+    expected = int(start.group(1))
+    saved_path = start.group(2).decode()
+
+    # Offset -> bytes, for the pieces that arrived whole
+    pieces = {}
+    body = raw[start.end() :].split(f"{tag}:end".encode())[0]
+    for part in body.split(f"{tag}@".encode())[1:]:
+        offset, _, piece = part.partition(b"\n")
+        if offset.isdigit() and len(piece) == min(PIECE_BYTES, expected - int(offset)):
+            pieces[int(offset)] = piece
+
+    if saved_path:
         try:
-            raw = ep_in.read(16384, timeout=500)
-        except usb.core.USBTimeoutError:
-            if chunks:
-                consecutive_timeouts += 1
-                # 3 consecutive 500ms timeouts = 1.5s of silence; no more data coming
-                if consecutive_timeouts >= 3:
-                    break
-            continue
-        consecutive_timeouts = 0
-        payload = hdlc.decode(bytes(raw))
-        if not payload or not payload.startswith(header):
-            continue
-        if len(payload) < 9:
-            break
-        final_flag = payload[8]
-        chunk = payload[9:].rstrip(b"\x00").decode("ascii", errors="replace")
-        if chunk:
-            chunks.append(chunk)
-        if final_flag:
-            break
-    return "".join(chunks)
+            for offset in range(0, expected, PIECE_BYTES):
+                if offset not in pieces:
+                    size = min(PIECE_BYTES, expected - offset)
+                    try:
+                        # The output is text, so unlike a file it needs no base64
+                        pieces[offset] = _read_exactly(
+                            ep_out,
+                            ep_in,
+                            f"dd if={saved_path} bs={PIECE_BYTES} "
+                            f"skip={offset // PIECE_BYTES} count=1 2>/dev/null",
+                            size,
+                        )
+                    except RuntimeError as e:
+                        logger.warning(f"exec_command: {e}")
+                        break
+        finally:
+            try:
+                _exec_shell(ep_out, ep_in, f"rm -f {saved_path}")
+            except usb.core.USBError as e:
+                logger.warning(f"Could not remove {saved_path}: {e}")
+
+    return _join_pieces(pieces, expected)
+
+
+def _join_pieces(pieces: dict, expected: int) -> str:
+    """Join the pieces in order, or raise with every gap clearly marked."""
+    if sum(map(len, pieces.values())) == expected:
+        output = b"".join(pieces[offset] for offset in sorted(pieces))
+        return output.decode("utf-8", errors="replace")
+
+    parts = []
+    for offset in range(0, expected, PIECE_BYTES):
+        if offset in pieces:
+            parts.append(pieces[offset].decode("utf-8", errors="replace"))
+        elif not parts or parts[-1] != _GAP_MARKER:
+            parts.append(_GAP_MARKER)
+    received = sum(map(len, pieces.values()))
+    raise IncompleteOutput(received, expected, "".join(parts))
+
+
+def _decode_base64(encoded: bytes) -> bytes:
+    """Decode base64, or return b"" if part of it is missing or damaged."""
+    try:
+        return base64.b64decode(encoded)
+    except binascii.Error:
+        return b""
 
 
 # --- Probe ---
@@ -337,63 +436,106 @@ def pull_file(
     if file_size == 0:
         raise RuntimeError(f"Cannot determine size of {remote_path!r} (not a regular file or block device?)")
 
-    with open(local_path, "wb") as f:
-        offset = 0
-        while offset < file_size:
-            to_read = min(chunk_size, file_size - offset)
-            # bs=1 is correct for regular files (byte-level skip/count).
-            # Block devices require aligned access: use bs=chunk_size with skip as block index.
-            if offset % chunk_size == 0 and to_read == chunk_size:
-                cmd = f"dd if={remote_path} bs={chunk_size} skip={offset // chunk_size} count=1 2>/dev/null | base64"
-            else:
-                cmd = f"dd if={remote_path} bs=1 skip={offset} count={to_read} 2>/dev/null | base64"
-            b64 = _exec_shell(ep_out, ep_in, cmd, timeout_s=15.0).strip()
-            if not b64:
-                raise RuntimeError(f"Empty response at offset {offset}")
-            chunk = base64.b64decode(b64)
-            f.write(chunk)
-            offset += len(chunk)
-            if progress_cb:
-                progress_cb(offset, file_size)
-            if len(chunk) < to_read:
-                break
+    # Write to a temporary name, so a failed pull never looks like a finished one
+    # and never replaces an existing file
+    partial_path = f"{local_path}.part"
+    try:
+        with open(partial_path, "wb") as f:
+            offset = 0
+            while offset < file_size:
+                to_read = min(chunk_size, file_size - offset)
+                f.write(_read_chunk(ep_out, ep_in, remote_path, offset, to_read, chunk_size))
+                offset += to_read
+                if progress_cb:
+                    progress_cb(offset, file_size)
+        os.replace(partial_path, local_path)
+    except BaseException:
+        if os.path.exists(partial_path):
+            os.remove(partial_path)
+        raise
     return True
 
 
+def _read_chunk(
+    ep_out, ep_in, remote_path: str, offset: int, to_read: int, chunk_size: int
+) -> bytes:
+    """Read exactly to_read bytes of a remote file."""
+    # bs=1 is correct for regular files (byte-level skip/count).
+    # Block devices require aligned access: use bs=chunk_size with skip as block index.
+    if offset % chunk_size == 0 and to_read == chunk_size:
+        dd = f"dd if={remote_path} bs={chunk_size} skip={offset // chunk_size} count=1"
+    else:
+        dd = f"dd if={remote_path} bs=1 skip={offset} count={to_read}"
+    # Print the base64 in one write: see the notes above PIECE_BYTES
+    cmd = f'b=$({dd} 2>/dev/null|base64);print -r -- "$b"'
+    try:
+        return _read_exactly(ep_out, ep_in, cmd, to_read, _decode_base64)
+    except RuntimeError as e:
+        raise RuntimeError(f"{e} (at offset {offset:,})") from e
+
+
+READ_ATTEMPTS = 4
+
+
+def _read_exactly(ep_out, ep_in, cmd: str, size: int, decode=bytes) -> bytes:
+    """Run a repeatable read command until decode(output) has the right size."""
+    received = 0
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        raw, _ = _read_shell(ep_out, ep_in, cmd, timeout_s=15.0)
+        data = decode(raw)
+        if len(data) == size:
+            return data
+        received = len(data)
+        logger.debug(f"attempt {attempt}: {received} of {size} bytes from {cmd!r}")
+    raise RuntimeError(
+        f"Got {received:,} of {size:,} bytes after {READ_ATTEMPTS} attempts"
+    )
+
+
 def _exec_shell(ep_out, ep_in, cmd: str, timeout_s: float = 10.0) -> str:
-    """Raw shell exec on already-claimed interface."""
+    """Raw shell exec on already-claimed interface. For short output only."""
+    raw, _ = _read_shell(ep_out, ep_in, cmd, timeout_s)
+    return raw.decode("ascii", errors="replace")
+
+
+def _read_shell(ep_out, ep_in, cmd: str, timeout_s: float) -> tuple:
+    """Run a command and collect what arrives. Returns (output bytes, finished).
+
+    timeout_s limits the wait for the first output. After that, reading goes on
+    until the device says it is done, or goes quiet for 1.5 seconds.
+    """
     pkt = _header(CMD_SHELL_OUTPUT) + cmd.encode() + b"\x00"
     header = pkt[:4]
     ep_out.write(hdlc.encode(pkt))
 
+    decoder = hdlc.StreamDecoder()
     chunks = []
+    finished = False
     consecutive_timeouts = 0
-    read_count = 0
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while not finished and (chunks or time.monotonic() < deadline):
         try:
             raw = ep_in.read(16384, timeout=500)
         except usb.core.USBTimeoutError:
             if chunks:
                 consecutive_timeouts += 1
-                logger.debug(f"_exec_shell: USB timeout #{consecutive_timeouts} (have {len(chunks)} chunks, {sum(len(c) for c in chunks)} chars)")
                 if consecutive_timeouts >= 3:
                     break
             continue
-        read_count += 1
         consecutive_timeouts = 0
-        payload = hdlc.decode(bytes(raw))
-        if not payload or not payload.startswith(header):
-            logger.debug(f"_exec_shell: read #{read_count}: {len(raw)} raw bytes, hdlc={'None' if payload is None else f'{len(payload)}B no header match'}")
-            continue
-        if len(payload) < 9:
-            logger.debug(f"_exec_shell: read #{read_count}: payload too short ({len(payload)}B)")
-            break
-        final_flag = payload[8]
-        chunk = payload[9:].rstrip(b"\x00").decode("ascii", errors="replace")
-        logger.debug(f"_exec_shell: read #{read_count}: {len(raw)} raw, {len(payload)}B payload, final={final_flag}, chunk={len(chunk)} chars")
-        if chunk:
-            chunks.append(chunk)
-        if final_flag:
-            break
-    return "".join(chunks)
+        for payload in decoder.feed(bytes(raw)):
+            # 4-byte header, 4 bytes we don't use, final flag, then the text
+            if payload[:4] != header:
+                continue
+            if len(payload) < 9:
+                finished = True
+                break
+            chunks.append(payload[9:].rstrip(b"\x00"))
+            if payload[8]:
+                finished = True
+                break
+    logger.debug(
+        f"shell: {len(chunks)} messages, {sum(map(len, chunks))} bytes, "
+        f"{decoder.bad_frames} bad frames, finished={finished}"
+    )
+    return b"".join(chunks), finished

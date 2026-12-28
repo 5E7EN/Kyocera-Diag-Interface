@@ -42,15 +42,16 @@ def _transact(ep_out, ep_in, pkt: bytes, timeout: float = 5.0) -> Optional[bytes
     """Send HDLC-framed packet, return first response matching the 6-byte header."""
     header = pkt[:6]
     ep_out.write(hdlc.encode(pkt))
+    decoder = hdlc.StreamDecoder()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             raw = ep_in.read(16384, timeout=500)
         except usb.core.USBTimeoutError:
             continue
-        payload = hdlc.decode(bytes(raw))
-        if payload and payload[:6] == header:
-            return payload
+        for payload in decoder.feed(bytes(raw)):
+            if payload[:6] == header:
+                return payload
     return None
 
 

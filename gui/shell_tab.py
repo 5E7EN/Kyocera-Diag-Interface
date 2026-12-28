@@ -10,6 +10,22 @@ from .widgets import Entry, Notice, Page, TextArea, WrapLabel, set_enabled, set_
 from core import device, diag
 
 
+DIAG_TIMEOUT_S = 60
+
+
+def _run_adb(command: str) -> tuple:
+    """Run a command and return (output, error)."""
+    return device.adb_shell(command), ""
+
+
+def _run_diag(command: str) -> tuple:
+    """Run a command and return (output, error)."""
+    try:
+        return diag.exec_command(command, timeout_s=DIAG_TIMEOUT_S), ""
+    except diag.IncompleteOutput as e:
+        return e.partial, f"{e} The gaps are marked above."
+
+
 class ShellTab(Page):
     def __init__(self, parent, session):
         super().__init__(parent, full_width=True)
@@ -138,24 +154,26 @@ class ShellTab(Page):
             self._history.append(command)
         self._history_index = len(self._history)
 
-        execute = (
-            device.adb_shell if self.session.mode == Mode.ADB else diag.exec_command
-        )
+        execute = _run_adb if self.session.mode == Mode.ADB else _run_diag
         self._write(f"{self._prompt()} ", "prompt")
         self._write(f"{command}\n")
         self._running = True
         self.session.run(
             "Running command",
             lambda: execute(f"{command} 2>&1"),  # Capture stderr too
-            self._on_output,
-            lambda message: self._on_output(f"Command failed: {message}", "err"),
+            lambda result: self._on_output(*result),
+            lambda message: self._on_output("", f"Command failed: {message}"),
         )
         return "break"
 
-    def _on_output(self, output: str, *tags: str):
+    def _on_output(self, output: str, error: str = ""):
         self._running = False
         output = (output or "").rstrip("\n")
-        self._write(f"{output}\n\n" if output else "\n", *tags)
+        if output:
+            self._write(f"{output}\n")
+        if error:
+            self._write(f"{error}\n", "err")
+        self._write("\n")
         self.session.set_status("Ready")
 
     def _stop_waiting(self):
