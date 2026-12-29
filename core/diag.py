@@ -2,10 +2,12 @@
 
 import base64
 import binascii
+import errno
 import logging
 import os
 import re
 import secrets
+import shlex
 import struct
 import time
 from typing import Optional
@@ -174,6 +176,12 @@ def _get_connection(vid: int = KYOCERA_VID, pid: int = PID_DIAG):
         usb.util.claim_interface(dev, iface)
     except usb.core.USBError as e:
         logger.error(f"Failed to claim interface: {e}")
+        # Resetting here would disturb whichever program has the connection
+        if e.errno in (errno.EACCES, errno.EBUSY):
+            raise ConnectionError(
+                "Another program is using the phone's Diag connection. "
+                "Close it and try again."
+            ) from e
         try:
             dev.reset()
             usb.util.claim_interface(dev, iface)
@@ -405,36 +413,71 @@ def set_factory_flag(flags: int, vid: int = KYOCERA_VID, pid: int = PID_DIAG) ->
 
 # --- File pull ---
 
+# Sent as base64 in one write, this takes five messages (see PIECE_BYTES). It is a
+# multiple of 512 because block devices are read in sectors.
+FILE_CHUNK_BYTES = 3072
+
+# Old Androids have no base64. Their shell can still read raw bytes into an array
+# of numbers ("0 255 13"), which takes up to four characters per byte.
+FILE_CHUNK_BYTES_PLAIN = 1024
+
+# Prints "base64" if the phone has it, then one line about a file: "missing",
+# "folder", "denied", "other", "block <sectors>" or "file <size>". A partition has no file size, so ask the
+# kernel: old Androids have no blockdev. Shell arithmetic is only 32-bit, so
+# sectors are converted to bytes on this side.
+_FILE_INFO_SCRIPT = (
+    "f={path};whence -p base64 >/dev/null&&echo base64;"
+    "if [ ! -e \"$f\" ];then echo missing;"
+    "elif [ -d \"$f\" ];then echo folder;"
+    "elif [ ! -r \"$f\" ];then echo denied;"
+    "elif [ -b \"$f\" ];then "
+    "n=$(realpath \"$f\"||readlink -f \"$f\"||print -r -- \"$f\");read s<\"/sys/class/block/${{n##*/}}/size\";"
+    "echo block $s;"
+    "elif [ -f \"$f\" ];then n=$(wc -c <\"$f\")||n=$(ls -l \"$f\");echo file $n;"
+    "else echo other;fi"
+)
+
+
+def _file_info(ep_out, ep_in, remote_path: str) -> tuple:
+    """Return (size in bytes, whether the device has base64) for a file or partition."""
+    script = _FILE_INFO_SCRIPT.format(path=shlex.quote(remote_path))
+    reply = _exec_shell(ep_out, ep_in, script).strip()
+    has_base64 = reply.startswith("base64")
+    kind, _, detail = reply.removeprefix("base64").strip().partition(" ")
+
+    problems = {
+        "missing": "there is no such file on the phone.",
+        "folder": "it is a folder. Only single files can be pulled.",
+        "denied": "the phone does not allow reading it.",
+        "other": "it is not a regular file or a partition.",
+    }
+    if kind in problems:
+        raise RuntimeError(problems[kind])
+
+    if kind == "block" and detail.isdigit():
+        return int(detail) * 512, has_base64
+    # Either a plain number from wc, or an "ls -l" line, where the size is the
+    # number just before the date
+    size = re.search(r"^\s*(\d+)\s*$|\s(\d+)\s+\d{4}-\d\d-\d\d\s", detail)
+    if kind == "file" and size:
+        return int(size.group(1) or size.group(2)), has_base64
+    raise RuntimeError("the phone did not report its size.")
+
 
 def pull_file(
     remote_path: str,
     local_path: str,
-    chunk_size: int = 512,
     vid: int = KYOCERA_VID,
     pid: int = PID_DIAG,
     progress_cb=None,
 ) -> bool:
-    """Pull a file via diag shell using chunked base64. progress_cb(offset, total) called per chunk."""
+    """Pull a file via diag shell, piece by piece. progress_cb(offset, total) called per chunk."""
     dev, iface, ep_out, ep_in = _get_connection(vid, pid)
     if not dev:
         raise ConnectionError("Diag device not found")
 
-    # Get file size — wc -c returns 0 for block devices, so fall back to blockdev
-    size_out = _exec_shell(ep_out, ep_in, f"wc -c < {remote_path} 2>/dev/null")
-    cleaned = "".join(c for c in size_out if c.isdigit() or c in (" ", "\n"))
-    try:
-        file_size = int(cleaned.strip().split()[0])
-    except (ValueError, IndexError):
-        file_size = 0
-    if file_size == 0:
-        size_out = _exec_shell(ep_out, ep_in, f"blockdev --getsize64 {remote_path} 2>/dev/null")
-        cleaned = "".join(c for c in size_out if c.isdigit() or c in (" ", "\n"))
-        try:
-            file_size = int(cleaned.strip().split()[0])
-        except (ValueError, IndexError):
-            pass
-    if file_size == 0:
-        raise RuntimeError(f"Cannot determine size of {remote_path!r} (not a regular file or block device?)")
+    file_size, has_base64 = _file_info(ep_out, ep_in, remote_path)
+    chunk_size = FILE_CHUNK_BYTES if has_base64 else FILE_CHUNK_BYTES_PLAIN
 
     # Write to a temporary name, so a failed pull never looks like a finished one
     # and never replaces an existing file
@@ -444,7 +487,10 @@ def pull_file(
             offset = 0
             while offset < file_size:
                 to_read = min(chunk_size, file_size - offset)
-                f.write(_read_chunk(ep_out, ep_in, remote_path, offset, to_read, chunk_size))
+                chunk = _read_chunk(
+                    ep_out, ep_in, remote_path, offset, to_read, chunk_size, has_base64
+                )
+                f.write(chunk)
                 offset += to_read
                 if progress_cb:
                     progress_cb(offset, file_size)
@@ -457,21 +503,44 @@ def pull_file(
 
 
 def _read_chunk(
-    ep_out, ep_in, remote_path: str, offset: int, to_read: int, chunk_size: int
+    ep_out,
+    ep_in,
+    remote_path: str,
+    offset: int,
+    to_read: int,
+    chunk_size: int,
+    has_base64: bool,
 ) -> bytes:
-    """Read exactly to_read bytes of a remote file."""
-    # bs=1 is correct for regular files (byte-level skip/count).
-    # Block devices require aligned access: use bs=chunk_size with skip as block index.
-    if offset % chunk_size == 0 and to_read == chunk_size:
-        dd = f"dd if={remote_path} bs={chunk_size} skip={offset // chunk_size} count=1"
+    """Read to_read bytes at offset, which must be a multiple of chunk_size."""
+    # The last chunk needs no special case: dd stops at the end by itself
+    dd = (
+        f"dd if={shlex.quote(remote_path)} bs={chunk_size} "
+        f"skip={offset // chunk_size} count=1 2>/dev/null"
+    )
+    # Either way, print it all in one write: see the notes above PIECE_BYTES
+    if has_base64:
+        cmd = f'b=$({dd}|base64);print -r -- "$b"'
+        decode = _decode_base64
     else:
-        dd = f"dd if={remote_path} bs=1 skip={offset} count={to_read}"
-    # Print the base64 in one write: see the notes above PIECE_BYTES
-    cmd = f'b=$({dd} 2>/dev/null|base64);print -r -- "$b"'
+        # Ask for the exact number: Android 5's shell returns nothing at all when
+        # fewer bytes are left than requested
+        cmd = f'set +U;{dd}|{{ read -raN{to_read} a;print -r -- "${{a[*]}}";}}'
+        decode = _decode_numbers
     try:
-        return _read_exactly(ep_out, ep_in, cmd, to_read, _decode_base64)
+        # Cut to size in case the file has grown since
+        return _read_exactly(
+            ep_out, ep_in, cmd, to_read, lambda raw: decode(raw)[:to_read]
+        )
     except RuntimeError as e:
         raise RuntimeError(f"{e} (at offset {offset:,})") from e
+
+
+def _decode_numbers(text: bytes) -> bytes:
+    """Decode b"0 255 13", or return b"" if part of it is damaged."""
+    try:
+        return bytes(int(number) for number in text.split())
+    except ValueError:
+        return b""
 
 
 READ_ATTEMPTS = 4
